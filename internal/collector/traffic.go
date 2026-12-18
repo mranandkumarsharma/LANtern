@@ -6,7 +6,7 @@ import (
 	stdnet "net"
 	"time"
 
-	"network-monitor/internal/storage"
+	"lantern/internal/storage"
 
 	"github.com/shirou/gopsutil/v3/net"
 )

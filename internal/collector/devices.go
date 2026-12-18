@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"network-monitor/internal/storage"
+	"lantern/internal/storage"
 )
 
 const (

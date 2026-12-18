@@ -5,7 +5,7 @@ const PROBES = 30;
 const $ = (selector) => document.querySelector(selector);
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
-const state = { interfaces: {}, devices: {}, pings: {}, throughput: [] };
+const state = { interfaces: {}, devices: {}, pings: {}, dns: {}, capture: {}, throughput: [] };
 const hostColors = new Map(); // a host keeps its colour while the page is open
 const charts = {};
 
@@ -207,12 +207,32 @@ function drawInterfaces() {
   "No traffic yet.");
 }
 
+const topCounts = (counts) => Object.entries(counts || {}).sort((a, b) => b[1] - a[1]).slice(0, 4)
+  .map(([name, n]) => `${name} ${n}`).join(" · ");
+
+function drawLogs() {
+  const { dns, capture } = state;
+  $("#dns-card").hidden = !dns.enabled;
+  if (dns.enabled) {
+    $("#dns-summary").textContent = `${dns.total} total · ${topCounts(dns.counts)}`;
+    fill("#dns-table", (dns.entries || []).map((q) => [[clock(q.time)], [q.name, "mono"], [q.type], [q.result],
+      [q.source], [millis(q.took), "num"], [q.client, "mono"]]), "No lookups yet.");
+  }
+  $("#capture-card").hidden = !capture.enabled;
+  if (capture.enabled) {
+    $("#capture-summary").textContent = `${capture.total} total · ${topCounts(capture.counts)}`;
+    fill("#capture-table", (capture.entries || []).map((p) => [[clock(p.time)], [p.protocol], [p.source, "mono"],
+      [p.destination, "mono"], [bytes(p.length), "num"], [p.info || "–"]]), "No packets yet.");
+  }
+}
+
 function draw() {
   drawSummary();
   drawCharts();
   drawPings();
   drawDevices();
   drawInterfaces();
+  drawLogs();
 }
 
 // ---------- data ----------
@@ -220,6 +240,8 @@ function receive(data) {
   state.interfaces = data.interfaces || {};
   state.devices = data.devices || {};
   state.pings = data.pings || {};
+  state.dns = data.dns || {};
+  state.capture = data.capture || {};
   state.throughput.push({ time: data.timestamp, rx: data.total_rx || 0, tx: data.total_tx || 0 });
   state.throughput.splice(0, state.throughput.length - HISTORY);
   $("#last-update").textContent = `Updated ${clock(data.timestamp)}`;

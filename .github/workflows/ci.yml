@@ -19,3 +19,8 @@ jobs:
           go-version-file: go.mod
       - run: go vet ./...
       - run: go test -race ./...
+      - name: Build with packet capture
+        if: runner.os != 'Windows'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y libpcap-dev; fi
+          go vet -tags pcap ./... && go build -tags pcap -o /dev/null .

@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"network-monitor/internal/storage"
+	"lantern/internal/storage"
 
 	"golang.org/x/net/icmp"
 	"golang.org/x/net/ipv4"
@@ -112,7 +112,7 @@ func pingICMP(host string, timeout time.Duration) (time.Duration, error) {
 	defer conn.Close()
 
 	id, seq := rand.IntN(1<<16), rand.IntN(1<<16)
-	token := fmt.Sprintf("netmon-%d-%d", id, seq)
+	token := fmt.Sprintf("lantern-%d-%d", id, seq)
 	msg, err := (&icmp.Message{
 		Type: ipv4.ICMPTypeEcho,
 		Body: &icmp.Echo{ID: id, Seq: seq, Data: []byte(token)},
