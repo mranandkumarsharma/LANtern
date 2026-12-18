@@ -1,0 +1,5 @@
+/network-monitor
+/network-monitor.exe
+*.test
+*.log
+.DS_Store

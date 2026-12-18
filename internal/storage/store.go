@@ -1,6 +1,8 @@
+// Package storage keeps recent network measurements in memory.
 package storage
 
 import (
+	"slices"
 	"sync"
 	"time"
 )
@@ -8,26 +10,28 @@ import (
 const (
 	MaxHistoryPoints = 100
 	MaxDevices       = 256
+	inactiveAfter    = 5 * time.Minute
 )
 
+// Store is safe for concurrent use. Getters return copies.
 type Store struct {
-	mu          sync.RWMutex
-	Interfaces  map[string]*InterfaceStats
-	Devices     map[string]*Device
-	PingResults map[string]*PingStats
-	LastUpdated time.Time
+	mu         sync.RWMutex
+	interfaces map[string]*InterfaceStats
+	devices    map[string]*Device
+	pings      map[string]*PingStats
+	now        func() time.Time
 }
 
 type InterfaceStats struct {
-	Name      string       `json:"name"`
-	BytesRx   uint64       `json:"bytes_rx"`
-	BytesTx   uint64       `json:"bytes_tx"`
-	PacketsRx uint64       `json:"packets_rx"`
-	PacketsTx uint64       `json:"packets_tx"`
-	SpeedRx   float64      `json:"speed_rx"`   // bytes per second
-	SpeedTx   float64      `json:"speed_tx"`   // bytes per second
-	History   []DataPoint  `json:"history"`
-	LastCheck time.Time    `json:"last_check"`
+	Name      string      `json:"name"`
+	BytesRx   uint64      `json:"bytes_rx"`
+	BytesTx   uint64      `json:"bytes_tx"`
+	PacketsRx uint64      `json:"packets_rx"`
+	PacketsTx uint64      `json:"packets_tx"`
+	SpeedRx   float64     `json:"speed_rx"` // bytes per second
+	SpeedTx   float64     `json:"speed_tx"`
+	History   []DataPoint `json:"history,omitempty"`
+	LastCheck time.Time   `json:"last_check"`
 }
 
 type DataPoint struct {
@@ -44,18 +48,19 @@ type Device struct {
 	Hostname string    `json:"hostname"`
 	LastSeen time.Time `json:"last_seen"`
 	IsActive bool      `json:"is_active"`
-	Vendor   string    `json:"vendor,omitempty"`
 }
 
+// PingStats summarises the most recent MaxHistoryPoints probes of one host.
 type PingStats struct {
-	Host         string        `json:"host"`
-	LastLatency  time.Duration `json:"last_latency"`
-	AvgLatency   time.Duration `json:"avg_latency"`
-	PacketLoss   float64       `json:"packet_loss"`
-	TotalPings   int           `json:"total_pings"`
-	FailedPings  int           `json:"failed_pings"`
-	History      []PingPoint   `json:"history"`
-	LastUpdated  time.Time     `json:"last_updated"`
+	Host        string        `json:"host"`
+	Method      string        `json:"method"`
+	LastLatency time.Duration `json:"last_latency"`
+	AvgLatency  time.Duration `json:"avg_latency"`
+	PacketLoss  float64       `json:"packet_loss"`
+	TotalPings  int           `json:"total_pings"`
+	FailedPings int           `json:"failed_pings"`
+	History     []PingPoint   `json:"history"`
+	LastUpdated time.Time     `json:"last_updated"`
 }
 
 type PingPoint struct {
@@ -64,264 +69,162 @@ type PingPoint struct {
 	Success   bool          `json:"success"`
 }
 
+// NewStore returns an empty store.
 func NewStore() *Store {
 	return &Store{
-		Interfaces:  make(map[string]*InterfaceStats),
-		Devices:     make(map[string]*Device),
-		PingResults: make(map[string]*PingStats),
-		LastUpdated: time.Now(),
+		interfaces: map[string]*InterfaceStats{},
+		devices:    map[string]*Device{},
+		pings:      map[string]*PingStats{},
+		now:        time.Now,
 	}
+}
+
+// rate is zero when a counter went backwards (interface reset or wrap).
+func rate(current, previous uint64, seconds float64) float64 {
+	if current < previous || seconds <= 0 {
+		return 0
+	}
+	return float64(current-previous) / seconds
+}
+
+func trim[T any](history []T) []T {
+	if extra := len(history) - MaxHistoryPoints; extra > 0 {
+		return history[extra:]
+	}
+	return history
 }
 
 func (s *Store) UpdateInterface(name string, bytesRx, bytesTx, packetsRx, packetsTx uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 
-	now := time.Now()
-	
-	if iface, exists := s.Interfaces[name]; exists {
-		// Calculate speeds
-		timeDiff := now.Sub(iface.LastCheck).Seconds()
-		if timeDiff > 0 {
-			iface.SpeedRx = float64(bytesRx-iface.BytesRx) / timeDiff
-			iface.SpeedTx = float64(bytesTx-iface.BytesTx) / timeDiff
-		}
-
-		// Add to history
-		point := DataPoint{
-			Timestamp: now,
-			BytesRx:   bytesRx,
-			BytesTx:   bytesTx,
-			SpeedRx:   iface.SpeedRx,
-			SpeedTx:   iface.SpeedTx,
-		}
-		
-		iface.History = append(iface.History, point)
-		if len(iface.History) > MaxHistoryPoints {
-			iface.History = iface.History[1:]
-		}
-
-		// Update current values
-		iface.BytesRx = bytesRx
-		iface.BytesTx = bytesTx
-		iface.PacketsRx = packetsRx
-		iface.PacketsTx = packetsTx
-		iface.LastCheck = now
+	i, seen := s.interfaces[name]
+	if !seen {
+		i = &InterfaceStats{Name: name}
+		s.interfaces[name] = i
 	} else {
-		// New interface
-		s.Interfaces[name] = &InterfaceStats{
-			Name:      name,
-			BytesRx:   bytesRx,
-			BytesTx:   bytesTx,
-			PacketsRx: packetsRx,
-			PacketsTx: packetsTx,
-			SpeedRx:   0,
-			SpeedTx:   0,
-			History:   []DataPoint{},
-			LastCheck: now,
-		}
+		seconds := now.Sub(i.LastCheck).Seconds()
+		i.SpeedRx = rate(bytesRx, i.BytesRx, seconds)
+		i.SpeedTx = rate(bytesTx, i.BytesTx, seconds)
+		i.History = trim(append(i.History, DataPoint{now, bytesRx, bytesTx, i.SpeedRx, i.SpeedTx}))
 	}
-	
-	s.LastUpdated = now
+	i.BytesRx, i.BytesTx, i.PacketsRx, i.PacketsTx, i.LastCheck = bytesRx, bytesTx, packetsRx, packetsTx, now
 }
 
+// RetainInterfaces forgets interfaces that have disappeared.
+func (s *Store) RetainInterfaces(present map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name := range s.interfaces {
+		if !present[name] {
+			delete(s.interfaces, name)
+		}
+	}
+}
+
+// UpdateDevice records a sighting. Empty mac or hostname keeps the known value.
 func (s *Store) UpdateDevice(ip, mac, hostname string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
-	
-	if device, exists := s.Devices[ip]; exists {
-		device.LastSeen = now
-		device.IsActive = true
-		if hostname != "" && device.Hostname == "" {
-			device.Hostname = hostname
+	d, seen := s.devices[ip]
+	if !seen {
+		if len(s.devices) >= MaxDevices {
+			s.evictOldest()
 		}
-		if mac != "" && device.MAC == "" {
-			device.MAC = mac
-		}
-	} else {
-		s.Devices[ip] = &Device{
-			IP:       ip,
-			MAC:      mac,
-			Hostname: hostname,
-			LastSeen: now,
-			IsActive: true,
-		}
+		d = &Device{IP: ip}
+		s.devices[ip] = d
 	}
+	if mac != "" {
+		if d.MAC != "" && d.MAC != mac {
+			d.Hostname = "" // the address now belongs to another machine
+		}
+		d.MAC = mac
+	}
+	if hostname != "" {
+		d.Hostname = hostname
+	}
+	d.LastSeen = s.now()
 }
 
-func (s *Store) UpdatePing(host string, latency time.Duration, success bool) {
+func (s *Store) evictOldest() {
+	var oldest *Device
+	for _, d := range s.devices {
+		if oldest == nil || d.LastSeen.Before(oldest.LastSeen) {
+			oldest = d
+		}
+	}
+	delete(s.devices, oldest.IP)
+}
+
+// StorePing records one probe.
+func (s *Store) StorePing(host string, rtt time.Duration, success bool, method string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := s.now()
 
-	now := time.Now()
-	
-	if ping, exists := s.PingResults[host]; exists {
-		ping.TotalPings++
-		if !success {
-			ping.FailedPings++
+	p, seen := s.pings[host]
+	if !seen {
+		p = &PingStats{Host: host}
+		s.pings[host] = p
+	}
+	if !success {
+		rtt = 0
+	}
+	p.Method, p.LastLatency, p.LastUpdated = method, rtt, now
+	p.History = trim(append(p.History, PingPoint{now, rtt, success}))
+
+	var total time.Duration
+	p.FailedPings = 0
+	for _, point := range p.History {
+		if point.Success {
+			total += point.Latency
 		} else {
-			ping.LastLatency = latency
-		}
-		
-		// Calculate packet loss
-		ping.PacketLoss = float64(ping.FailedPings) / float64(ping.TotalPings) * 100
-		
-		// Calculate average latency (only successful pings)
-		if success && len(ping.History) > 0 {
-			total := latency
-			count := 1
-			for _, point := range ping.History {
-				if point.Success {
-					total += point.Latency
-					count++
-				}
-			}
-			ping.AvgLatency = total / time.Duration(count)
-		}
-		
-		// Add to history
-		point := PingPoint{
-			Timestamp: now,
-			Latency:   latency,
-			Success:   success,
-		}
-		
-		ping.History = append(ping.History, point)
-		if len(ping.History) > MaxHistoryPoints {
-			ping.History = ping.History[1:]
-		}
-		
-		ping.LastUpdated = now
-	} else {
-		// New ping target
-		s.PingResults[host] = &PingStats{
-			Host:        host,
-			LastLatency: latency,
-			TotalPings:  1,
-			FailedPings: 0,
-			History:     []PingPoint{{Timestamp: now, Latency: latency, Success: success}},
-			LastUpdated: now,
-		}
-		
-		if !success {
-			s.PingResults[host].FailedPings = 1
-			s.PingResults[host].PacketLoss = 100.0
+			p.FailedPings++
 		}
 	}
-}
-// ...existing code...
-
-// Add this method to your Store struct
-func (s *Store) StorePingData(host string, rtt time.Duration, success bool, method string) {
-    s.mu.Lock()
-    defer s.mu.Unlock()
-
-    now := time.Now()
-    
-    if ping, exists := s.PingResults[host]; exists {
-        ping.TotalPings++
-        if !success {
-            ping.FailedPings++
-        } else {
-            ping.LastLatency = rtt
-        }
-        
-        // Calculate packet loss
-        ping.PacketLoss = float64(ping.FailedPings) / float64(ping.TotalPings) * 100
-        
-        // Calculate average latency (only successful pings)
-        if success && len(ping.History) > 0 {
-            total := rtt
-            count := 1
-            for _, point := range ping.History {
-                if point.Success {
-                    total += point.Latency
-                    count++
-                }
-            }
-            ping.AvgLatency = total / time.Duration(count)
-        }
-        
-        // Add to history
-        point := PingPoint{
-            Timestamp: now,
-            Latency:   rtt,
-            Success:   success,
-        }
-        
-        ping.History = append(ping.History, point)
-        if len(ping.History) > MaxHistoryPoints {
-            ping.History = ping.History[1:]
-        }
-        
-        ping.LastUpdated = now
-    } else {
-        // New ping target
-        avgLatency := time.Duration(0)
-        packetLoss := 0.0
-        failedPings := 0
-        
-        if success {
-            avgLatency = rtt
-        } else {
-            failedPings = 1
-            packetLoss = 100.0
-        }
-        
-        s.PingResults[host] = &PingStats{
-            Host:        host,
-            LastLatency: rtt,
-            AvgLatency:  avgLatency,
-            PacketLoss:  packetLoss,
-            TotalPings:  1,
-            FailedPings: failedPings,
-            History:     []PingPoint{{Timestamp: now, Latency: rtt, Success: success}},
-            LastUpdated: now,
-        }
-    }
-    
-    s.LastUpdated = now
+	p.TotalPings = len(p.History)
+	p.PacketLoss = float64(p.FailedPings) / float64(p.TotalPings) * 100
+	p.AvgLatency = 0
+	if ok := p.TotalPings - p.FailedPings; ok > 0 {
+		p.AvgLatency = total / time.Duration(ok)
+	}
 }
 
-
-func (s *Store) GetInterfaces() map[string]*InterfaceStats {
+func (s *Store) Interfaces() map[string]InterfaceStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	
-	result := make(map[string]*InterfaceStats)
-	for k, v := range s.Interfaces {
-		result[k] = v
+	result := make(map[string]InterfaceStats, len(s.interfaces))
+	for name, i := range s.interfaces {
+		c := *i
+		c.History = slices.Clone(i.History)
+		result[name] = c
 	}
 	return result
 }
 
-func (s *Store) GetDevices() map[string]*Device {
+func (s *Store) Devices() map[string]Device {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	
-	// Mark devices inactive if not seen for 5 minutes
-	cutoff := time.Now().Add(-5 * time.Minute)
-	result := make(map[string]*Device)
-	
-	for k, v := range s.Devices {
-		device := *v // copy
-		if device.LastSeen.Before(cutoff) {
-			device.IsActive = false
-		}
-		result[k] = &device
+	cutoff := s.now().Add(-inactiveAfter)
+	result := make(map[string]Device, len(s.devices))
+	for ip, d := range s.devices {
+		c := *d
+		c.IsActive = !c.LastSeen.Before(cutoff)
+		result[ip] = c
 	}
 	return result
 }
 
-func (s *Store) GetPings() map[string]*PingStats {
+func (s *Store) Pings() map[string]PingStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	
-	result := make(map[string]*PingStats)
-	for k, v := range s.PingResults {
-		result[k] = v
+	result := make(map[string]PingStats, len(s.pings))
+	for host, p := range s.pings {
+		c := *p
+		c.History = slices.Clone(p.History)
+		result[host] = c
 	}
 	return result
 }

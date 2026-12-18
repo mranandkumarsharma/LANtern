@@ -1,7 +1,9 @@
 package collector
 
 import (
+	"context"
 	"log"
+	stdnet "net"
 	"time"
 
 	"network-monitor/internal/storage"
@@ -9,45 +11,43 @@ import (
 	"github.com/shirou/gopsutil/v3/net"
 )
 
+// TrafficCollector samples the byte counters of each network interface.
 type TrafficCollector struct {
 	store *storage.Store
 }
 
+// NewTrafficCollector returns a collector that records samples in store.
 func NewTrafficCollector(store *storage.Store) *TrafficCollector {
 	return &TrafficCollector{store: store}
 }
 
-func (tc *TrafficCollector) Start(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	log.Println("Traffic collector started")
-
-	for {
-		tc.collectTrafficStats()
-		<-ticker.C
-	}
+// Start samples immediately and then every interval until ctx is cancelled.
+func (tc *TrafficCollector) Start(ctx context.Context, interval time.Duration) {
+	every(ctx, interval, tc.collect)
 }
 
-func (tc *TrafficCollector) collectTrafficStats() {
-	interfaces, err := net.IOCounters(true)
+func (tc *TrafficCollector) collect() {
+	counters, err := net.IOCounters(true)
 	if err != nil {
-		log.Printf("Error collecting network stats: %v", err)
+		log.Printf("collecting network counters: %v", err)
 		return
 	}
 
-	for _, iface := range interfaces {
-		// Skip loopback interfaces (Linux and Windows)
-		if iface.Name == "lo" || iface.Name == "Loopback Pseudo-Interface 1" {
+	// Loopback has different names on each system, so go by its flag.
+	loopback := map[string]bool{}
+	if interfaces, err := stdnet.Interfaces(); err == nil {
+		for _, i := range interfaces {
+			loopback[i.Name] = i.Flags&stdnet.FlagLoopback != 0
+		}
+	}
+
+	present := map[string]bool{}
+	for _, c := range counters {
+		if loopback[c.Name] {
 			continue
 		}
-
-		tc.store.UpdateInterface(
-			iface.Name,
-			iface.BytesRecv,
-			iface.BytesSent,
-			iface.PacketsRecv,
-			iface.PacketsSent,
-		)
+		present[c.Name] = true
+		tc.store.UpdateInterface(c.Name, c.BytesRecv, c.BytesSent, c.PacketsRecv, c.PacketsSent)
 	}
+	tc.store.RetainInterfaces(present)
 }

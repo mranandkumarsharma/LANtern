@@ -1,11 +1,12 @@
 package collector
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
-	"os"
-	"runtime"
+	"sync"
 	"time"
 
 	"network-monitor/internal/storage"
@@ -14,281 +15,154 @@ import (
 	"golang.org/x/net/ipv4"
 )
 
-// PingResult holds the result of a ping operation
-type PingResult struct {
-    Host     string
-    RTT      time.Duration
-    Success  bool
-    Method   string // "ICMP" or "TCP"
-    Error    error
-}
+const probeTimeout = 2 * time.Second
 
-// PingCollector handles ping monitoring
+// PingCollector measures latency to a set of targets.
 type PingCollector struct {
-    store   *storage.Store
-    targets []string
+	store   *storage.Store
+	targets []string
+	up      map[string]bool
 }
 
-// NewPingCollector creates a new ping collector
-func NewPingCollector(store *storage.Store) *PingCollector {
-    targets := []string{"8.8.8.8", "1.1.1.1", "127.0.0.1"}
-    
-    // Add gateway IP if available
-    if gateway := getGatewayIP(); gateway != "" {
-        targets = append([]string{gateway}, targets...)
-        log.Printf("Gateway IP detected: %s", gateway)
-    }
-    
-    log.Printf("OS: %s, Initialized ping collector with targets: %v", runtime.GOOS, targets)
-    
-    return &PingCollector{
-        store:   store,
-        targets: targets,
-    }
+// NewPingCollector monitors targets and, if found, the default gateway.
+func NewPingCollector(store *storage.Store, targets []string) *PingCollector {
+	if gateway := defaultGateway(); gateway != "" {
+		targets = append([]string{gateway}, targets...)
+	}
+	log.Printf("ping targets: %v", targets)
+	return &PingCollector{store: store, targets: targets, up: map[string]bool{}}
 }
 
-// Start begins the ping collection process
-func (pc *PingCollector) Start(interval time.Duration) {
-    ticker := time.NewTicker(interval)
-    defer ticker.Stop()
-    
-    log.Printf("Starting ping collector with interval %v", interval)
-    
-    // Run initial collection
-    pc.collectPingData()
-    
-    for range ticker.C {
-        pc.collectPingData()
-    }
+// Start probes immediately and then every interval until ctx is cancelled.
+func (pc *PingCollector) Start(ctx context.Context, interval time.Duration) {
+	every(ctx, interval, func() { pc.collect() })
 }
 
-// collectPingData performs ping tests on all targets
-func (pc *PingCollector) collectPingData() {
-    for _, target := range pc.targets {
-        result := pingHost(target)
-        
-        // Store the ping result
-        pc.store.StorePingData(target, result.RTT, result.Success, result.Method)
-        
-        if result.Success {
-            log.Printf("✓ %s ping to %s: RTT = %v", result.Method, result.Host, result.RTT)
-        } else {
-            log.Printf("✗ Ping to %s failed: %v", result.Host, result.Error)
-        }
-    }
+// collect probes all targets in parallel, so one dead host delays no other.
+func (pc *PingCollector) collect() {
+	type result struct {
+		rtt    time.Duration
+		method string
+		err    error
+	}
+	results := make([]result, len(pc.targets))
+	var wg sync.WaitGroup
+	for i, target := range pc.targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := &results[i]
+			r.rtt, r.method, r.err = probe(target)
+		}()
+	}
+	wg.Wait()
+
+	for i, target := range pc.targets {
+		r := results[i]
+		ok := r.err == nil
+		pc.store.StorePing(target, r.rtt, ok, r.method)
+		// Log changes of state only.
+		if was, seen := pc.up[target]; !seen || was != ok {
+			if ok {
+				log.Printf("%s is reachable (%s)", target, r.method)
+			} else {
+				log.Printf("%s is unreachable: %v", target, r.err)
+			}
+			pc.up[target] = ok
+		}
+	}
 }
 
-// pingHost attempts ICMP ping first, then falls back to TCP ping
-func pingHost(host string) PingResult {
-    // Try ICMP first
-    rtt, err := pingICMP(host)
-    if err == nil {
-        return PingResult{
-            Host:    host,
-            RTT:     rtt,
-            Success: true,
-            Method:  "ICMP",
-        }
-    }
-
-    log.Printf("ICMP ping failed for %s: %v", host, err)
-    log.Printf("Trying TCP ping fallback...")
-
-    // Try TCP ping on common ports
-    tcpPorts := []string{"80", "443", "53", "22"}
-    
-    for _, port := range tcpPorts {
-        rtt, err := tcpPing(host, port, 3*time.Second)
-        if err == nil {
-            return PingResult{
-                Host:    host,
-                RTT:     rtt,
-                Success: true,
-                Method:  fmt.Sprintf("TCP:%s", port),
-            }
-        }
-    }
-
-    return PingResult{
-        Host:    host,
-        Success: false,
-        Method:  "FAILED",
-        Error:   fmt.Errorf("both ICMP and TCP ping failed"),
-    }
+// probe tries ICMP, then falls back to opening a TCP connection.
+func probe(host string) (time.Duration, string, error) {
+	rtt, icmpErr := pingICMP(host, probeTimeout)
+	if icmpErr == nil {
+		return rtt, "ICMP", nil
+	}
+	for _, port := range []string{"443", "80", "53"} {
+		start := time.Now()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), probeTimeout)
+		if err == nil {
+			rtt := time.Since(start)
+			conn.Close()
+			return rtt, "TCP:" + port, nil
+		}
+	}
+	return 0, "FAILED", fmt.Errorf("no TCP port answered; ICMP: %w", icmpErr)
 }
 
-// pingICMP performs ICMP ping
-func pingICMP(host string) (time.Duration, error) {
-    // Resolve IP address
-    ipAddr, err := net.ResolveIPAddr("ip4", host)
-    if err != nil {
-        return 0, fmt.Errorf("resolve IP: %w", err)
-    }
+// pingICMP uses a raw socket when permitted, otherwise the unprivileged
+// datagram socket available on macOS and Linux.
+func pingICMP(host string, timeout time.Duration) (time.Duration, error) {
+	ip, err := net.ResolveIPAddr("ip4", host)
+	if err != nil {
+		return 0, err
+	}
 
-    // Create ICMP connection
-    var conn *icmp.PacketConn
-    if runtime.GOOS == "windows" {
-        // Windows typically allows unprivileged ICMP
-        conn, err = icmp.ListenPacket("ip4:icmp", "0.0.0.0")
-    } else {
-        // Unix systems usually require root for raw sockets
-        conn, err = icmp.ListenPacket("ip4:icmp", "0.0.0.0")
-        if err != nil {
-            // Try unprivileged ping socket (Linux 3.0+)
-            conn, err = icmp.ListenPacket("udp4", "0.0.0.0")
-        }
-    }
-    
-    if err != nil {
-        return 0, fmt.Errorf("listen ICMP (may need root/admin): %w", err)
-    }
-    defer conn.Close()
+	var dst net.Addr = ip
+	conn, err := icmp.ListenPacket("ip4:icmp", "0.0.0.0")
+	datagram := err != nil
+	if datagram {
+		conn, err = icmp.ListenPacket("udp4", "0.0.0.0")
+		dst = &net.UDPAddr{IP: ip.IP}
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
 
-    // Create ICMP message
-    msg := icmp.Message{
-        Type: ipv4.ICMPTypeEcho,
-        Code: 0,
-        Body: &icmp.Echo{
-            ID:   os.Getpid() & 0xffff,
-            Seq:  1,
-            Data: []byte("ping-test-data"),
-        },
-    }
+	id, seq := rand.IntN(1<<16), rand.IntN(1<<16)
+	token := fmt.Sprintf("netmon-%d-%d", id, seq)
+	msg, err := (&icmp.Message{
+		Type: ipv4.ICMPTypeEcho,
+		Body: &icmp.Echo{ID: id, Seq: seq, Data: []byte(token)},
+	}).Marshal(nil)
+	if err != nil {
+		return 0, err
+	}
 
-    msgBytes, err := msg.Marshal(nil)
-    if err != nil {
-        return 0, fmt.Errorf("marshal ICMP: %w", err)
-    }
+	start := time.Now()
+	if err := conn.SetDeadline(start.Add(timeout)); err != nil {
+		return 0, err
+	}
+	if _, err := conn.WriteTo(msg, dst); err != nil {
+		return 0, err
+	}
 
-    // Send ping
-    start := time.Now()
-    _, err = conn.WriteTo(msgBytes, ipAddr)
-    if err != nil {
-        return 0, fmt.Errorf("send ICMP: %w", err)
-    }
-
-    // Set read timeout
-    err = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-    if err != nil {
-        return 0, fmt.Errorf("set deadline: %w", err)
-    }
-
-    // Read reply
-    reply := make([]byte, 1500)
-    n, peer, err := conn.ReadFrom(reply)
-    if err != nil {
-        return 0, fmt.Errorf("read ICMP reply: %w", err)
-    }
-
-    duration := time.Since(start)
-
-    // Verify the reply is from our target
-    if peer.String() != ipAddr.String() {
-        return 0, fmt.Errorf("reply from wrong host: got %s, expected %s", peer.String(), ipAddr.String())
-    }
-
-    // Parse ICMP reply
-    var parsedMsg *icmp.Message
-    if runtime.GOOS == "windows" {
-        // Windows includes IP header in raw socket
-        if n < 20 {
-            return 0, fmt.Errorf("reply too short")
-        }
-        parsedMsg, err = icmp.ParseMessage(1, reply[20:n]) // 1 is the ICMP protocol number
-    } else {
-        parsedMsg, err = icmp.ParseMessage(1, reply[:n]) // 1 is the ICMP protocol number
-    }
-    
-    if err != nil {
-        return 0, fmt.Errorf("parse ICMP reply: %w", err)
-    }
-
-    // Check if it's an echo reply
-    switch parsedMsg.Type {
-    case ipv4.ICMPTypeEchoReply:
-        // Verify it's our ping
-        if echo, ok := parsedMsg.Body.(*icmp.Echo); ok {
-            if echo.ID == (os.Getpid() & 0xffff) {
-                return duration, nil
-            }
-        }
-        return 0, fmt.Errorf("echo reply ID mismatch")
-    case ipv4.ICMPTypeDestinationUnreachable:
-        return 0, fmt.Errorf("destination unreachable")
-    case ipv4.ICMPTypeTimeExceeded:
-        return 0, fmt.Errorf("time exceeded")
-    default:
-        return 0, fmt.Errorf("unexpected ICMP type: %v", parsedMsg.Type)
-    }
+	// A raw socket sees all ICMP traffic, so read until our own reply arrives.
+	// The kernel may rewrite the ID on datagram sockets, so match the payload.
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := conn.ReadFrom(buf)
+		if err != nil {
+			return 0, err
+		}
+		if isReply(buf[:n], seq, token) {
+			return time.Since(start), nil
+		}
+	}
 }
 
-// tcpPing performs TCP connectivity test
-func tcpPing(host, port string, timeout time.Duration) (time.Duration, error) {
-    start := time.Now()
-    
-    // Attempt TCP connection
-    conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), timeout)
-    if err != nil {
-        return 0, fmt.Errorf("TCP connect to %s:%s: %w", host, port, err)
-    }
-    defer conn.Close()
-    
-    duration := time.Since(start)
-    return duration, nil
+func isReply(packet []byte, seq int, token string) bool {
+	const protocolICMP = 1
+	msg, err := icmp.ParseMessage(protocolICMP, packet)
+	if err != nil || msg.Type != ipv4.ICMPTypeEchoReply {
+		return false
+	}
+	echo, ok := msg.Body.(*icmp.Echo)
+	return ok && echo.Seq == seq && string(echo.Data) == token
 }
 
-// getGatewayIP detects the default gateway IP address
-func getGatewayIP() string {
-    log.Println("Detecting gateway IP...")
-    
-    // Try to get default route
-    conn, err := net.Dial("udp", "8.8.8.8:80")
-    if err != nil {
-        log.Printf("Could not detect gateway via UDP dial: %v", err)
-        return ""
-    }
-    defer conn.Close()
-    
-    localAddr := conn.LocalAddr().(*net.UDPAddr)
-    localIP := localAddr.IP.String()
-    
-    // Parse the local IP to determine likely gateway
-    ip := net.ParseIP(localIP)
-    if ip == nil {
-        return ""
-    }
-    
-    // For typical home networks, gateway is usually x.x.x.1
-    if ip.To4() != nil {
-        octets := ip.To4()
-        gateway := fmt.Sprintf("%d.%d.%d.1", octets[0], octets[1], octets[2])
-        
-        // Verify this IP responds before returning it
-        if isValidGateway(gateway) {
-            log.Printf("Gateway IP found: %s", gateway)
-            return gateway
-        }
-    }
-    
-    log.Printf("No valid gateway IP found")
-    return ""
-}
-
-// isValidGateway checks if the IP responds to ping or TCP
-func isValidGateway(ip string) bool {
-    // Quick TCP check on port 80 or 53
-    conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "80"), 2*time.Second)
-    if err == nil {
-        conn.Close()
-        return true
-    }
-    
-    // Try DNS port
-    conn, err = net.DialTimeout("tcp", net.JoinHostPort(ip, "53"), 2*time.Second)
-    if err == nil {
-        conn.Close()
-        return true
-    }
-    
-    return false
+// every runs fn now and then on each tick until ctx is cancelled.
+func every(ctx context.Context, interval time.Duration, fn func()) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		fn()
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }

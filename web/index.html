@@ -1,162 +1,91 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Network Monitor Dashboard</title>
-    <link rel="stylesheet" href="style.css" />
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/3.9.1/chart.min.js"></script>
-  </head>
-  <body>
-    <div class="container">
-      <header>
-        <h1>🌐 Network Monitor Dashboard</h1>
-        <div class="status-bar">
-          <span id="connection-status" class="status connected"
-            >● Connected</span
-          >
-          <span id="last-update">Last update: --</span>
-          <button id="export-btn" class="export-btn">📊 Export Data</button>
-        </div>
-      </header>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Network Monitor</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="chart.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" hidden>
+    <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 4v15M6 13l6 6 6-6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 20V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-devices" viewBox="0 0 24 24"><rect x="3" y="4" width="14" height="10" rx="2"/><path d="M7 18h6"/><rect x="17" y="10" width="4" height="10" rx="1"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 8v4l3 2"/></symbol>
+    <symbol id="i-loss" viewBox="0 0 24 24"><path d="M12 4l9 16H3zM12 10v4M12 17v.01"/></symbol>
+    <symbol id="i-export" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2"/></symbol>
+  </svg>
 
-      <div class="dashboard">
-        <!-- Overview Cards -->
-        <section class="overview">
-          <div class="card">
-            <h3>Total Bandwidth</h3>
-            <div class="metric">
-              <span id="total-rx" class="metric-value">0 KB/s</span>
-              <small>↓ Download</small>
-            </div>
-            <div class="metric">
-              <span id="total-tx" class="metric-value">0 KB/s</span>
-              <small>↑ Upload</small>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>Active Devices</h3>
-            <div class="metric">
-              <span id="active-devices" class="metric-value">0</span>
-              <small>Online</small>
-            </div>
-            <div class="metric">
-              <span id="total-devices" class="metric-value">0</span>
-              <small>Total</small>
-            </div>
-          </div>
-
-          <div class="card">
-            <h3>Network Health</h3>
-            <div class="metric">
-              <span id="avg-latency" class="metric-value">0ms</span>
-              <small>Avg Latency</small>
-            </div>
-            <div class="metric">
-              <span id="packet-loss" class="metric-value">0%</span>
-              <small>Packet Loss</small>
-            </div>
-          </div>
-        </section>
-
-        <!-- Charts Section -->
-        <section class="charts">
-          <div class="chart-container">
-            <h3>Bandwidth Usage</h3>
-            <canvas id="bandwidth-chart"></canvas>
-          </div>
-
-          <div class="chart-container">
-            <h3>Network Latency</h3>
-            <canvas id="latency-chart"></canvas>
-          </div>
-        </section>
-
-        <!-- Tables Section -->
-        <section class="tables">
-          <div class="table-container">
-            <h3>Network Interfaces</h3>
-            <div class="table-controls">
-              <button id="refresh-interfaces" class="btn">🔄 Refresh</button>
-            </div>
-            <table id="interfaces-table">
-              <thead>
-                <tr>
-                  <th>Interface</th>
-                  <th>Download</th>
-                  <th>Upload</th>
-                  <th>Speed ↓</th>
-                  <th>Speed ↑</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-
-          <div class="table-container">
-            <h3>Connected Devices</h3>
-            <div class="table-controls">
-              <label>
-                <input type="checkbox" id="show-inactive" /> Show Inactive
-              </label>
-              <button id="refresh-devices" class="btn">🔄 Refresh</button>
-            </div>
-            <table id="devices-table">
-              <thead>
-                <tr>
-                  <th>IP Address</th>
-                  <th>MAC Address</th>
-                  <th>Hostname</th>
-                  <th>Last Seen</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-
-          <div class="table-container">
-            <h3>Ping Statistics</h3>
-            <div class="table-controls">
-              <button id="refresh-pings" class="btn">🔄 Refresh</button>
-            </div>
-            <table id="ping-table">
-              <thead>
-                <tr>
-                  <th>Host</th>
-                  <th>Last Latency</th>
-                  <th>Avg Latency</th>
-                  <th>Packet Loss</th>
-                  <th>Status</th>
-                </tr>
-              </thead>
-              <tbody></tbody>
-            </table>
-          </div>
-        </section>
+  <header class="top">
+    <span class="logo"><svg><use href="#i-pulse"/></svg></span>
+    <h1>Network Monitor</h1>
+    <span id="connection" class="badge warn" role="status"><i></i><span>Connecting</span></span>
+    <span class="spacer"></span>
+    <span id="last-update" class="muted"></span>
+    <details class="menu">
+      <summary class="btn"><svg><use href="#i-export"/></svg>Export</summary>
+      <div>
+        <a href="api/export/csv?type=traffic" download>Traffic history (CSV)</a>
+        <a href="api/export/csv?type=devices" download>Devices (CSV)</a>
+        <a href="api/export/csv?type=ping" download>Ping history (CSV)</a>
       </div>
+    </details>
+    <button id="theme" class="btn icon" aria-label="Switch theme" title="Switch theme"><svg><use href="#i-sun"/></svg></button>
+  </header>
 
-      <!-- Export Modal -->
-      <div id="export-modal" class="modal">
-        <div class="modal-content">
-          <span class="close">&times;</span>
-          <h3>Export Network Data</h3>
-          <div class="export-options">
-            <button onclick="exportData('traffic')" class="btn">
-              📈 Traffic Data
-            </button>
-            <button onclick="exportData('devices')" class="btn">
-              📱 Device List
-            </button>
-            <button onclick="exportData('ping')" class="btn">
-              🏓 Ping Statistics
-            </button>
-          </div>
-        </div>
+  <main>
+    <section class="stats" aria-label="Summary">
+      <article><h2><svg><use href="#i-down"/></svg>Download</h2><p id="total-rx" class="value">–</p><p class="sub">across all interfaces</p></article>
+      <article><h2><svg><use href="#i-up"/></svg>Upload</h2><p id="total-tx" class="value">–</p><p class="sub">across all interfaces</p></article>
+      <article><h2><svg><use href="#i-devices"/></svg>Devices online</h2><p id="active-devices" class="value">–</p><p id="total-devices" class="sub">&nbsp;</p></article>
+      <article><h2><svg><use href="#i-clock"/></svg>Latency</h2><p id="avg-latency" class="value">–</p><p class="sub">average of reachable hosts</p></article>
+      <article><h2><svg><use href="#i-loss"/></svg>Packet loss</h2><p id="packet-loss" class="value">–</p><p id="health" class="sub">&nbsp;</p></article>
+    </section>
+
+    <section class="grid two">
+      <article class="card">
+        <div class="card-head"><h3>Throughput</h3><div id="bandwidth-legend" class="legend"></div></div>
+        <div class="chart"><canvas id="bandwidth-chart" role="img" aria-label="Download and upload speed over time"></canvas></div>
+      </article>
+      <article class="card">
+        <div class="card-head"><h3>Latency</h3><div id="latency-legend" class="legend"></div></div>
+        <div class="chart"><canvas id="latency-chart" role="img" aria-label="Latency of each monitored host over time"></canvas></div>
+      </article>
+    </section>
+
+    <article class="card">
+      <div class="card-head"><h3>Monitored hosts</h3></div>
+      <div class="scroll"><table id="ping-table">
+        <thead><tr><th>Host</th><th>Status</th><th>Recent probes</th><th class="num">Last</th><th class="num">Average</th><th class="num">Loss</th><th>Method</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
+
+    <article class="card">
+      <div class="card-head">
+        <h3>Devices <span id="device-count" class="count"></span></h3>
+        <span class="spacer"></span>
+        <input id="device-search" type="search" placeholder="Search IP, MAC or name" aria-label="Search devices" autocomplete="off">
+        <label class="check"><input type="checkbox" id="show-inactive">Show offline</label>
       </div>
-    </div>
+      <div class="scroll"><table id="devices-table">
+        <thead><tr><th>IP address</th><th>Hostname</th><th>MAC address</th><th>Last seen</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
 
-    <script src="app.js"></script>
-  </body>
+    <article class="card">
+      <div class="card-head"><h3>Interfaces</h3></div>
+      <div class="scroll"><table id="interfaces-table">
+        <thead><tr><th>Interface</th><th class="num">Download rate</th><th class="num">Upload rate</th><th class="num">Received</th><th class="num">Sent</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
+  </main>
+</body>
 </html>
