@@ -76,13 +76,8 @@ func New(store *storage.Store, records Records, upstreams []string) *Server {
 // Serve listens on addr over UDP and TCP until ctx is cancelled. It returns once
 // both listeners are open, with the address actually in use.
 func (s *Server) Serve(ctx context.Context, addr string) (string, error) {
-	packet, err := net.ListenPacket("udp", addr)
+	packet, listener, err := listen(addr)
 	if err != nil {
-		return "", err
-	}
-	listener, err := net.Listen("tcp", packet.LocalAddr().String())
-	if err != nil {
-		packet.Close()
 		return "", err
 	}
 	servers := []*dns.Server{{PacketConn: packet, Handler: s}, {Listener: listener, Handler: s}}
@@ -99,6 +94,27 @@ func (s *Server) Serve(ctx context.Context, addr string) (string, error) {
 		}
 	}()
 	return packet.LocalAddr().String(), nil
+}
+
+// listen opens UDP and TCP on the same port. With port 0 the free UDP port it is
+// given may be unavailable for TCP (Windows reserves ranges), so it tries again.
+func listen(addr string) (packet net.PacketConn, listener net.Listener, err error) {
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	for attempt := 1; ; attempt++ {
+		if packet, err = net.ListenPacket("udp", addr); err != nil {
+			return nil, nil, err
+		}
+		if listener, err = net.Listen("tcp", packet.LocalAddr().String()); err == nil {
+			return packet, listener, nil
+		}
+		packet.Close()
+		if port != "0" || attempt == 20 {
+			return nil, nil, err
+		}
+	}
 }
 
 // ServeDNS implements dns.Handler.
