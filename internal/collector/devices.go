@@ -1,180 +1,182 @@
 package collector
 
 import (
-	"bufio"
 	"bytes"
+	"context"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"network-monitor/internal/storage"
 )
 
-type DeviceInfo struct {
-	IP       string
-	MAC      string
-	Hostname string
-}
+const (
+	sweepWorkers = 64
+	// Larger networks are scanned only around our own address.
+	maxSweepBits = 24
+)
 
+// DeviceCollector finds hosts on the local network with a ping sweep and the
+// system ARP table.
 type DeviceCollector struct {
-	store *storage.Store
+	store  *storage.Store
+	warned bool
 }
 
+// NewDeviceCollector returns a collector that records devices in store.
 func NewDeviceCollector(store *storage.Store) *DeviceCollector {
 	return &DeviceCollector{store: store}
 }
 
-func (dc *DeviceCollector) Start(interval time.Duration) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	log.Println("Device collector started")
+// Start scans immediately and then every interval until ctx is cancelled.
+func (dc *DeviceCollector) Start(ctx context.Context, interval time.Duration) {
+	every(ctx, interval, func() { dc.discover(ctx) })
+}
 
-	for range ticker.C {
-		dc.discoverDevices()
+func (dc *DeviceCollector) discover(ctx context.Context) {
+	var alive []string
+	if prefix, ok := localPrefix(); ok {
+		alive = sweep(ctx, hosts(prefix), ping)
+	}
+
+	// Read the ARP table after the sweep, which fills it.
+	out, err := readARP(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("reading ARP table: %v", err)
+	}
+	devices := parseARP(bytes.NewReader(out))
+	if runtime.GOOS == "darwin" && len(out) == 0 && len(alive) > 0 && !dc.warned {
+		dc.warned = true
+		log.Print("macOS returned an empty ARP table, so MAC addresses are missing. " +
+			"Allow your terminal under System Settings > Privacy & Security > Local Network.")
+	}
+	for _, ip := range alive {
+		if _, ok := devices[ip]; !ok {
+			devices[ip] = ""
+		}
+	}
+
+	for ip, mac := range devices {
+		if ctx.Err() != nil {
+			return
+		}
+		dc.store.UpdateDevice(ip, mac, lookupName(ctx, ip))
 	}
 }
 
-func (dc *DeviceCollector) discoverDevices() {
-	devices := dc.parseARPTable()
-	subnet := dc.getLocalSubnet()
+// readARP returns the system's ARP table. Linux exposes it as a file, so the
+// often missing arp command is not needed there.
+func readARP(ctx context.Context) ([]byte, error) {
+	switch runtime.GOOS {
+	case "linux":
+		return os.ReadFile("/proc/net/arp")
+	case "windows":
+		return exec.CommandContext(ctx, "arp", "-a").Output()
+	}
+	return exec.CommandContext(ctx, "arp", "-a", "-n").Output()
+}
 
-	if subnet != "" {
-		for _, ip := range dc.pingSweep(subnet) {
-			if _, exists := devices[ip]; !exists {
-				devices[ip] = &DeviceInfo{IP: ip}
+// localPrefix returns the private IPv4 network of the first active interface,
+// narrowed to at most 254 hosts.
+func localPrefix() (netip.Prefix, bool) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		log.Printf("listing interfaces: %v", err)
+		return netip.Prefix{}, false
+	}
+	for _, iface := range interfaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok {
+				if prefix, ok := sweepPrefix(ipnet.String()); ok {
+					return prefix, true
+				}
 			}
 		}
 	}
-
-	for _, device := range devices {
-		if device.Hostname == "" {
-			device.Hostname = dc.resolveHostname(device.IP)
-		}
-		dc.store.UpdateDevice(device.IP, device.MAC, device.Hostname)
-	}
+	return netip.Prefix{}, false
 }
 
-// parseARPTable fetches IP-MAC pairs using the system arp command (cross-platform)
-func (dc *DeviceCollector) parseARPTable() map[string]*DeviceInfo {
-	devices := make(map[string]*DeviceInfo)
-	cmd := exec.Command("arp", "-a")
-	var out bytes.Buffer
-	cmd.Stdout = &out
-
-	if err := cmd.Run(); err != nil {
-		log.Printf("Error executing arp: %v", err)
-		return devices
+func sweepPrefix(cidr string) (netip.Prefix, bool) {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil || !p.Addr().Is4() || !p.Addr().IsPrivate() {
+		return netip.Prefix{}, false
 	}
-
-	scanner := bufio.NewScanner(&out)
-	for scanner.Scan() {
-		line := scanner.Text()
-		parts := strings.Fields(line)
-		if len(parts) < 2 {
-			continue
-		}
-
-		ip := extractIP(parts[0])
-		mac := extractMAC(line)
-
-		if ip != "" && mac != "" {
-			devices[ip] = &DeviceInfo{IP: ip, MAC: mac}
-		}
-	}
-
-	return devices
+	return netip.PrefixFrom(p.Addr(), max(p.Bits(), maxSweepBits)).Masked(), true
 }
 
-func extractIP(s string) string {
-	s = strings.Trim(s, "()")
-	if ip := net.ParseIP(s); ip != nil {
-		return ip.String()
+// hosts lists the usable addresses, excluding network and broadcast.
+func hosts(p netip.Prefix) []string {
+	var all []string
+	for a := p.Addr(); p.Contains(a); a = a.Next() {
+		all = append(all, a.String())
 	}
-	return ""
+	if len(all) <= 2 {
+		return all
+	}
+	return all[1 : len(all)-1]
 }
 
-func extractMAC(s string) string {
-	// Looks for MAC in string like: "00:1a:2b:3c:4d:5e"
-	for _, word := range strings.Fields(s) {
-		if strings.Count(word, ":") == 5 {
-			return strings.ToLower(word)
-		}
-	}
-	return ""
-}
-
-// getLocalSubnet returns the first usable IPv4 subnet
-func (dc *DeviceCollector) getLocalSubnet() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		log.Println("Error fetching interfaces:", err)
-		return ""
-	}
-
-	for _, iface := range ifaces {
-		addrs, _ := iface.Addrs()
-		for _, addr := range addrs {
-			if ipnet, ok := addr.(*net.IPNet); ok && ipnet.IP.To4() != nil {
-				return ipnet.String()
-			}
-		}
-	}
-
-	return ""
-}
-
-// pingSweep pings IPs in subnet to discover active hosts
-func (dc *DeviceCollector) pingSweep(subnet string) []string {
-	_, ipnet, err := net.ParseCIDR(subnet)
-	if err != nil {
-		return nil
-	}
-
-	var active []string
-	for ip := ipnet.IP.Mask(ipnet.Mask); ipnet.Contains(ip); incIP(ip) {
-		ipStr := ip.String()
-		if strings.HasSuffix(ipStr, ".0") || strings.HasSuffix(ipStr, ".255") {
-			continue
-		}
-		if dc.ping(ipStr) {
-			active = append(active, ipStr)
-		}
-	}
-	return active
-}
-
-// incIP increases IP by one
-func incIP(ip net.IP) {
-	for j := len(ip) - 1; j >= 0; j-- {
-		ip[j]++
-		if ip[j] != 0 {
+// sweep probes addresses in parallel and returns those that answered.
+func sweep(ctx context.Context, ips []string, probe func(context.Context, string) bool) []string {
+	var (
+		mu    sync.Mutex
+		alive []string
+		wg    sync.WaitGroup
+	)
+	slots := make(chan struct{}, sweepWorkers)
+	for _, ip := range ips {
+		if ctx.Err() != nil {
 			break
 		}
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			if probe(ctx, ip) {
+				mu.Lock()
+				alive = append(alive, ip)
+				mu.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
+	return alive
 }
 
-// ping sends a single ICMP ping
-func (dc *DeviceCollector) ping(ip string) bool {
-	cmd := exec.Command("ping", "-c", "1", "-W", "1", ip)
-	if isWindows() {
-		cmd = exec.Command("ping", "-n", "1", "-w", "1000", ip)
+// ping sends one echo request with a one second timeout using the system tool,
+// which needs no special privileges. The -W unit differs between systems.
+func ping(ctx context.Context, ip string) bool {
+	args := []string{"-c", "1", "-W", "1", ip}
+	switch runtime.GOOS {
+	case "windows":
+		args = []string{"-n", "1", "-w", "1000", ip}
+	case "darwin":
+		args = []string{"-c", "1", "-W", "1000", ip}
 	}
-	return cmd.Run() == nil
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "ping", args...).Run() == nil
 }
 
-// resolveHostname resolves hostname from IP
-func (dc *DeviceCollector) resolveHostname(ip string) string {
-	names, err := net.LookupAddr(ip)
+func lookupName(ctx context.Context, ip string) string {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	names, err := net.DefaultResolver.LookupAddr(ctx, ip)
 	if err != nil || len(names) == 0 {
 		return ""
 	}
 	return strings.TrimSuffix(names[0], ".")
-}
-
-// isWindows returns true if the OS is Windows
-func isWindows() bool {
-	return strings.Contains(strings.ToLower(os.Getenv("OS")), "windows")
 }

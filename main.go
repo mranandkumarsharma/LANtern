@@ -1,61 +1,71 @@
+// Command network-monitor serves a live dashboard of the local network.
 package main
 
 import (
+	"context"
+	"errors"
+	"flag"
 	"log"
+	"net"
 	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
 	"time"
 
 	"network-monitor/internal/api"
 	"network-monitor/internal/collector"
 	"network-monitor/internal/storage"
-
-	"github.com/gorilla/mux"
+	"network-monitor/web"
 )
 
 func main() {
-	store := storage.NewStore()
+	addr := flag.String("addr", "127.0.0.1:8080", "listen address; use :8080 to allow other devices (there is no login)")
+	discover := flag.Bool("discover", true, "find devices by pinging the local network")
+	targets := flag.String("targets", "8.8.8.8,1.1.1.1", "comma-separated hosts to monitor, besides the gateway")
+	flag.Parse()
 
-	trafficCollector := collector.NewTrafficCollector(store)
-	deviceCollector := collector.NewDeviceCollector(store)
-	pingCollector := collector.NewPingCollector(store)
-
-	go trafficCollector.Start(2 * time.Second)
-	go deviceCollector.Start(10 * time.Second)
-	go pingCollector.Start(5 * time.Second)
-
-	apiHandler := api.NewHandler(store)
-
-	r := mux.NewRouter()
-
-	// API routes with /api prefix
-	apiRouter := r.PathPrefix("/api").Subrouter()
-	apiRouter.HandleFunc("/traffic", apiHandler.GetTraffic).Methods("GET")
-	apiRouter.HandleFunc("/traffic/{interface}", apiHandler.GetInterfaceTraffic).Methods("GET")
-	apiRouter.HandleFunc("/devices", apiHandler.GetDevices).Methods("GET")
-	apiRouter.HandleFunc("/devices/active", apiHandler.GetActiveDevices).Methods("GET")
-	apiRouter.HandleFunc("/ping/{host}", apiHandler.GetPing).Methods("GET")
-	apiRouter.HandleFunc("/ping", apiHandler.GetAllPings).Methods("GET")
-	apiRouter.HandleFunc("/export/csv", apiHandler.ExportCSV).Methods("GET")
-
-	// WebSocket route
-	r.HandleFunc("/ws", apiHandler.HandleWebSocket)
-
-	// Serve individual static files with correct names
-	r.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "./web/index.html") // serves as index.html
-	})
-	r.HandleFunc("/app.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript")
-		http.ServeFile(w, r, "./web/app.js")
-	})
-	r.HandleFunc("/style.css", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/css")
-		http.ServeFile(w, r, "./web/styles.css")
-	})
-
-	log.Println("Network Monitor Dashboard starting on :8080")
-	log.Println("Dashboard: http://localhost:8080")
-	log.Println("API: http://localhost:8080/api/")
-
-		log.Fatal(http.ListenAndServe(":8080", r))
+	host, _, err := net.SplitHostPort(*addr)
+	if err != nil {
+		log.Fatalf("invalid -addr: %v", err)
 	}
+	ip := net.ParseIP(host)
+	localOnly := host == "localhost" || ip != nil && ip.IsLoopback()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	store := storage.NewStore()
+	go collector.NewTrafficCollector(store).Start(ctx, 2*time.Second)
+	if *discover {
+		go collector.NewDeviceCollector(store).Start(ctx, 30*time.Second)
+	}
+	pings := collector.NewPingCollector(store, strings.FieldsFunc(*targets, func(r rune) bool { return r == ',' || r == ' ' }))
+	go pings.Start(ctx, 5*time.Second)
+
+	server := &http.Server{
+		Addr:              *addr,
+		Handler:           api.New(store, web.Files, localOnly),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+	go func() {
+		<-ctx.Done()
+		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdown)
+	}()
+
+	listener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("dashboard: http://%s", listener.Addr())
+	if !localOnly {
+		log.Print("warning: anyone who can reach this address can see your network data")
+	}
+	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

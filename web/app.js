@@ -1,461 +1,292 @@
-class NetworkDashboard {
-  constructor() {
-    this.ws = null;
-    this.charts = {};
-    this.data = {
-      interfaces: {},
-      devices: {},
-      pings: {},
-    };
+"use strict";
 
-    this.init();
+const HISTORY = 60; // points kept in the throughput chart
+const PROBES = 30;
+const $ = (selector) => document.querySelector(selector);
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+const state = { interfaces: {}, devices: {}, pings: {}, throughput: [] };
+const hostColors = new Map(); // a host keeps its colour while the page is open
+const charts = {};
+
+// ---------- formatting ----------
+function bytes(value) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let n = Number(value) || 0;
+  let unit = 0;
+  while (n >= 1024 && unit < units.length - 1) {
+    n /= 1024;
+    unit++;
   }
+  return `${n >= 100 || unit === 0 ? Math.round(n) : n.toFixed(1)} ${units[unit]}`;
+}
 
-  init() {
-    this.setupWebSocket();
-    this.setupCharts();
-    this.setupEventListeners();
-    this.fetchInitialData();
+const millis = (nanoseconds) => (nanoseconds ? `${(nanoseconds / 1e6).toFixed(1)} ms` : "–");
+
+function ago(timestamp) {
+  const seconds = Math.max(0, (Date.now() - new Date(timestamp)) / 1000);
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
+  return `${Math.floor(seconds / 3600)} h ago`;
+}
+
+const health = (loss) =>
+  loss < 10 ? ["good", "Healthy"] : loss < 50 ? ["warn", "Degraded"] : ["bad", "Down"];
+
+// ---------- DOM helpers ----------
+// Everything is set as text: hostnames are chosen by other devices on the network.
+function node(tag, text = "", className = "") {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  element.className = className;
+  return element;
+}
+
+function badge([level, label]) {
+  const element = node("span", "", `badge ${level}`);
+  element.append(node("i"), node("span", label));
+  return element;
+}
+
+function fill(table, rows, emptyMessage) {
+  const body = $(`${table} tbody`);
+  if (!rows.length) {
+    const cell = node("td", emptyMessage, "empty");
+    cell.colSpan = $(`${table} thead tr`).children.length;
+    const row = node("tr");
+    row.append(cell);
+    body.replaceChildren(row);
+    return;
   }
-
-  setupWebSocket() {
-    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws`;
-
-    this.ws = new WebSocket(wsUrl);
-
-    this.ws.onopen = () => {
-      console.log("WebSocket connected");
-      this.updateConnectionStatus(true);
-    };
-
-    this.ws.onmessage = (event) => {
-      const data = JSON.parse(event.data);
-      this.updateDashboard(data);
-    };
-
-    this.ws.onclose = () => {
-      console.log("WebSocket disconnected");
-      this.updateConnectionStatus(false);
-      // Reconnect after 5 seconds
-      setTimeout(() => this.setupWebSocket(), 5000);
-    };
-
-    this.ws.onerror = (error) => {
-      console.error("WebSocket error:", error);
-      this.updateConnectionStatus(false);
-    };
-  }
-
-  setupCharts() {
-    // Bandwidth Chart
-    const bandwidthCtx = document
-      .getElementById("bandwidth-chart")
-      .getContext("2d");
-    this.charts.bandwidth = new Chart(bandwidthCtx, {
-      type: "line",
-      data: {
-        labels: [],
-        datasets: [
-          {
-            label: "Download (KB/s)",
-            data: [],
-            borderColor: "#4CAF50",
-            backgroundColor: "rgba(76, 175, 80, 0.1)",
-            tension: 0.4,
-          },
-          {
-            label: "Upload (KB/s)",
-            data: [],
-            borderColor: "#2196F3",
-            backgroundColor: "rgba(33, 150, 243, 0.1)",
-            tension: 0.4,
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        scales: {
-          y: {
-            beginAtZero: true,
-            title: {
-              display: true,
-              text: "Speed (KB/s)",
-            },
-          },
-        },
-        plugins: {
-          legend: {
-            position: "top",
-          },
-        },
-      },
-    });
-
-    // Latency Chart
-    const latencyCtx = document
-      .getElementById("latency-chart")
-      .getContext("2d");
-    this.charts.latency = new Chart(latencyCtx, {
-      type: "line",
-      data: {
-        labels: [],
-        datasets: [],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        scales: {
-          y: {
-            beginAtZero: true,
-            title: {
-              display: true,
-              text: "Latency (ms)",
-            },
-          },
-        },
-        plugins: {
-          legend: {
-            position: "top",
-          },
-        },
-      },
-    });
-  }
-
-  setupEventListeners() {
-    // Export button
-    document.getElementById("export-btn").addEventListener("click", () => {
-      document.getElementById("export-modal").style.display = "block";
-    });
-
-    // Close modal
-    document.querySelector(".close").addEventListener("click", () => {
-      document.getElementById("export-modal").style.display = "none";
-    });
-
-    // Close modal when clicking outside
-    window.addEventListener("click", (event) => {
-      const modal = document.getElementById("export-modal");
-      if (event.target === modal) {
-        modal.style.display = "none";
-      }
-    });
-
-    // Show inactive devices toggle
-    document.getElementById("show-inactive").addEventListener("change", () => {
-      this.updateDevicesTable();
-    });
-
-    // Refresh buttons
-    document
-      .getElementById("refresh-interfaces")
-      .addEventListener("click", () => {
-        this.fetchTrafficData();
-      });
-
-    document.getElementById("refresh-devices").addEventListener("click", () => {
-      this.fetchDevicesData();
-    });
-
-    document.getElementById("refresh-pings").addEventListener("click", () => {
-      this.fetchPingData();
-    });
-  }
-
-  async fetchInitialData() {
-    try {
-      await Promise.all([
-        this.fetchTrafficData(),
-        this.fetchDevicesData(),
-        this.fetchPingData(),
-      ]);
-    } catch (error) {
-      console.error("Error fetching initial data:", error);
-    }
-  }
-
-  async fetchTrafficData() {
-    try {
-      const response = await fetch("/api/traffic");
-      const result = await response.json();
-      if (result.status === "success") {
-        this.data.interfaces = result.data.interfaces;
-        this.updateInterfacesTable();
-      }
-    } catch (error) {
-      console.error("Error fetching traffic data:", error);
-    }
-  }
-
-  async fetchDevicesData() {
-    try {
-      const response = await fetch("/api/devices");
-      const result = await response.json();
-      if (result.status === "success") {
-        this.data.devices = {};
-        result.data.devices.forEach((device) => {
-          this.data.devices[device.ip] = device;
-        });
-        this.updateDevicesTable();
-      }
-    } catch (error) {
-      console.error("Error fetching devices data:", error);
-    }
-  }
-
-  async fetchPingData() {
-    try {
-      const response = await fetch("/api/ping");
-      const result = await response.json();
-      if (result.status === "success") {
-        this.data.pings = result.data.pings;
-        this.updatePingTable();
-      }
-    } catch (error) {
-      console.error("Error fetching ping data:", error);
-    }
-  }
-
-  updateDashboard(data) {
-    this.data = {
-      interfaces: data.interfaces || {},
-      devices: data.devices || {},
-      pings: data.pings || {},
-    };
-
-    this.updateOverviewCards(data);
-    this.updateCharts();
-    this.updateTables();
-    this.updateLastUpdate();
-  }
-
-  updateOverviewCards(data) {
-    // Total bandwidth
-    const totalRx = this.formatBytes(data.total_rx || 0);
-    const totalTx = this.formatBytes(data.total_tx || 0);
-    document.getElementById("total-rx").textContent = totalRx + "/s";
-    document.getElementById("total-tx").textContent = totalTx + "/s";
-
-    // Device counts
-    document.getElementById("active-devices").textContent =
-      data.active_devices || 0;
-    document.getElementById("total-devices").textContent =
-      data.total_devices || 0;
-
-    // Network health
-    this.updateNetworkHealth();
-  }
-
-  updateNetworkHealth() {
-    const pings = Object.values(this.data.pings);
-    if (pings.length > 0) {
-      const avgLatency =
-        pings.reduce((sum, ping) => sum + (ping.avg_latency || 0), 0) /
-        pings.length;
-      const avgPacketLoss =
-        pings.reduce((sum, ping) => sum + (ping.packet_loss || 0), 0) /
-        pings.length;
-
-      document.getElementById("avg-latency").textContent =
-        this.formatLatency(avgLatency);
-      document.getElementById("packet-loss").textContent =
-        avgPacketLoss.toFixed(1) + "%";
-    }
-  }
-
-  updateCharts() {
-    this.updateBandwidthChart();
-    this.updateLatencyChart();
-  }
-
-  updateBandwidthChart() {
-    const chart = this.charts.bandwidth;
-    const now = new Date();
-
-    // Calculate total speeds
-    let totalRx = 0,
-      totalTx = 0;
-    Object.values(this.data.interfaces).forEach((iface) => {
-      totalRx += iface.speed_rx || 0;
-      totalTx += iface.speed_tx || 0;
-    });
-
-    // Add new data point
-    chart.data.labels.push(now.toLocaleTimeString());
-    chart.data.datasets[0].data.push(totalRx / 1024); // Convert to KB/s
-    chart.data.datasets[1].data.push(totalTx / 1024); // Convert to KB/s
-
-    // Keep only last 20 points
-    if (chart.data.labels.length > 20) {
-      chart.data.labels.shift();
-      chart.data.datasets[0].data.shift();
-      chart.data.datasets[1].data.shift();
-    }
-
-    chart.update("none");
-  }
-
-  updateLatencyChart() {
-    const chart = this.charts.latency;
-    const pings = this.data.pings;
-
-    // Update datasets for each ping target
-    const hosts = Object.keys(pings);
-    const colors = ["#FF6384", "#36A2EB", "#FFCE56", "#4BC0C0", "#9966FF"];
-
-    chart.data.datasets = hosts.map((host, index) => ({
-      label: host,
-      data: [],
-      borderColor: colors[index % colors.length],
-      backgroundColor: colors[index % colors.length] + "20",
-      tension: 0.4,
+  body.replaceChildren(...rows.map((cells) => {
+    const row = node("tr");
+    row.append(...cells.map(([content, className]) => {
+      const cell = node("td", "", className || "");
+      cell.append(content);
+      return cell;
     }));
+    return row;
+  }));
+}
 
-    // Get latest data points
-    if (hosts.length > 0) {
-      const latestTime = new Date().toLocaleTimeString();
-      chart.data.labels = [latestTime];
+// ---------- charts ----------
+const crosshair = {
+  id: "crosshair",
+  afterDatasetsDraw(chart) {
+    const active = chart.tooltip?.getActiveElements();
+    if (!active?.length) return;
+    const { ctx, chartArea } = chart;
+    ctx.save();
+    ctx.strokeStyle = css("--axis");
+    ctx.beginPath();
+    ctx.moveTo(active[0].element.x, chartArea.top);
+    ctx.lineTo(active[0].element.x, chartArea.bottom);
+    ctx.stroke();
+    ctx.restore();
+  },
+};
 
-      hosts.forEach((host, index) => {
-        const ping = pings[host];
-        const latencyMs = ping.last_latency ? ping.last_latency / 1000000 : 0;
-        chart.data.datasets[index].data = [latencyMs];
-      });
+function lineChart(id, format) {
+  return new Chart($(id), {
+    type: "line",
+    data: { labels: [], datasets: [] },
+    plugins: [crosshair],
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      animation: false,
+      interaction: { mode: "index", intersect: false },
+      elements: { point: { radius: 0, hoverRadius: 4 }, line: { borderWidth: 2, cubicInterpolationMode: "monotone" } },
+      plugins: {
+        legend: { display: false },
+        tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${format(c.parsed.y)}` } },
+      },
+      scales: {
+        x: { grid: { display: false }, ticks: { maxTicksLimit: 6, maxRotation: 0 } },
+        y: { beginAtZero: true, ticks: { maxTicksLimit: 5, callback: (v) => format(v) } },
+      },
+    },
+  });
+}
+
+function dataset(label, data, slot, filled = false) {
+  const color = css(`--s${slot}`);
+  return { label, data, borderColor: color, backgroundColor: filled ? `${color}1f` : color, fill: filled };
+}
+
+function drawChart(chart, legend, labels, datasets) {
+  for (const axis of Object.values(chart.options.scales)) {
+    axis.ticks.color = css("--muted");
+    axis.grid.color = css("--grid");
+    axis.grid.borderColor = css("--axis");
+  }
+  chart.data = { labels, datasets };
+  chart.update();
+  $(legend).replaceChildren(...datasets.map((d, i) => {
+    const item = node("span");
+    item.append(node("i", "", `c${d.slot ?? i + 1}`), node("span", d.label));
+    return item;
+  }));
+}
+
+const clock = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
+
+function drawCharts() {
+  drawChart(charts.throughput, "#bandwidth-legend", state.throughput.map((p) => clock(p.time)), [
+    dataset("Download", state.throughput.map((p) => p.rx), 1, true),
+    dataset("Upload", state.throughput.map((p) => p.tx), 2, true),
+  ]);
+
+  const hosts = Object.keys(state.pings).sort().slice(0, 5); // five distinct colours
+  for (const host of hosts) if (!hostColors.has(host)) hostColors.set(host, (hostColors.size % 5) + 1);
+  const recent = hosts.map((host) => (state.pings[host].history || []).slice(-PROBES));
+  const longest = recent.reduce((a, b) => (b.length > a.length ? b : a), []);
+  drawChart(charts.latency, "#latency-legend", longest.map((p) => clock(p.timestamp)), hosts.map((host, i) => ({
+    // A failed probe leaves a gap rather than showing as 0 ms.
+    ...dataset(host, [...Array(longest.length - recent[i].length).fill(null),
+      ...recent[i].map((p) => (p.success ? p.latency / 1e6 : null))], hostColors.get(host)),
+    slot: hostColors.get(host),
+  })));
+}
+
+// ---------- tables and summary ----------
+function drawSummary() {
+  const interfaces = Object.values(state.interfaces);
+  const sum = (key) => interfaces.reduce((total, i) => total + (i[key] || 0), 0);
+  $("#total-rx").textContent = `${bytes(sum("speed_rx"))}/s`;
+  $("#total-tx").textContent = `${bytes(sum("speed_tx"))}/s`;
+
+  const devices = Object.values(state.devices);
+  $("#active-devices").textContent = devices.filter((d) => d.is_active).length;
+  $("#total-devices").textContent = `of ${devices.length} seen`;
+
+  const pings = Object.values(state.pings);
+  if (!pings.length) return;
+  // Unreachable hosts have no latency and must not pull the average down.
+  const reachable = pings.filter((p) => p.avg_latency > 0);
+  $("#avg-latency").textContent = millis(reachable.reduce((t, p) => t + p.avg_latency, 0) / (reachable.length || 1));
+  const loss = pings.reduce((t, p) => t + p.packet_loss, 0) / pings.length;
+  $("#packet-loss").textContent = `${loss.toFixed(1)}%`;
+  $("#health").replaceChildren(badge(health(loss)));
+}
+
+function drawPings() {
+  fill("#ping-table", Object.values(state.pings).sort((a, b) => a.host.localeCompare(b.host)).map((p) => {
+    const probes = node("div", "", "probes");
+    probes.append(...(p.history || []).slice(-PROBES).map((point) => {
+      const bar = node("i", "", point.success ? "" : "fail");
+      bar.title = `${clock(point.timestamp)}: ${point.success ? millis(point.latency) : "no reply"}`;
+      return bar;
+    }));
+    return [[p.host, "mono"], [badge(health(p.packet_loss))], [probes], [millis(p.last_latency), "num"],
+      [millis(p.avg_latency), "num"], [`${p.packet_loss.toFixed(1)}%`, "num"], [p.method || "–"]];
+  }), "Waiting for the first probe…");
+}
+
+function drawDevices() {
+  const term = $("#device-search").value.trim().toLowerCase();
+  const showOffline = $("#show-inactive").checked;
+  const all = Object.values(state.devices);
+  const shown = all
+    .filter((d) => showOffline || d.is_active)
+    .filter((d) => `${d.ip} ${d.mac} ${d.hostname}`.toLowerCase().includes(term))
+    .sort((a, b) => a.ip.localeCompare(b.ip, undefined, { numeric: true }));
+  $("#device-count").textContent = all.length ? shown.length : "";
+  fill("#devices-table", shown.map((d) => [[d.ip, "mono"], [d.hostname || "–"], [d.mac || "–", "mono"],
+    [ago(d.last_seen)], [badge(d.is_active ? ["good", "Online"] : ["", "Offline"])]]),
+  all.length ? "No devices match." : "No devices found yet.");
+}
+
+function drawInterfaces() {
+  // Interfaces that have never carried traffic only add clutter.
+  const used = Object.values(state.interfaces)
+    .filter((i) => i.bytes_rx || i.bytes_tx)
+    .sort((a, b) => b.bytes_rx + b.bytes_tx - (a.bytes_rx + a.bytes_tx));
+  fill("#interfaces-table", used.map((i) => [[i.name, "mono"], [`${bytes(i.speed_rx)}/s`, "num"],
+    [`${bytes(i.speed_tx)}/s`, "num"], [bytes(i.bytes_rx), "num"], [bytes(i.bytes_tx), "num"]]),
+  "No traffic yet.");
+}
+
+function draw() {
+  drawSummary();
+  drawCharts();
+  drawPings();
+  drawDevices();
+  drawInterfaces();
+}
+
+// ---------- data ----------
+function receive(data) {
+  state.interfaces = data.interfaces || {};
+  state.devices = data.devices || {};
+  state.pings = data.pings || {};
+  state.throughput.push({ time: data.timestamp, rx: data.total_rx || 0, tx: data.total_tx || 0 });
+  state.throughput.splice(0, state.throughput.length - HISTORY);
+  $("#last-update").textContent = `Updated ${clock(data.timestamp)}`;
+  draw();
+}
+
+// Fill the throughput chart with what the server already recorded.
+async function loadHistory() {
+  try {
+    const result = await (await fetch("api/traffic")).json();
+    const seconds = new Map();
+    for (const i of Object.values(result.data.interfaces)) {
+      for (const p of i.history || []) {
+        const key = Math.round(new Date(p.timestamp) / 1000);
+        const total = seconds.get(key) || { time: p.timestamp, rx: 0, tx: 0 };
+        total.rx += p.speed_rx;
+        total.tx += p.speed_tx;
+        seconds.set(key, total);
+      }
     }
-
-    chart.update("none");
-  }
-
-  updateTables() {
-    this.updateInterfacesTable();
-    this.updateDevicesTable();
-    this.updatePingTable();
-  }
-
-  updateInterfacesTable() {
-    const tbody = document.querySelector("#interfaces-table tbody");
-    tbody.innerHTML = "";
-
-    Object.values(this.data.interfaces).forEach((iface) => {
-      const row = tbody.insertRow();
-      row.innerHTML = `
-                <td><strong>${iface.name}</strong></td>
-                <td>${this.formatBytes(iface.bytes_rx)}</td>
-                <td>${this.formatBytes(iface.bytes_tx)}</td>
-                <td class="speed-rx">${this.formatBytes(iface.speed_rx)}/s</td>
-                <td class="speed-tx">${this.formatBytes(iface.speed_tx)}/s</td>
-            `;
-    });
-  }
-
-  updateDevicesTable() {
-    const tbody = document.querySelector("#devices-table tbody");
-    const showInactive = document.getElementById("show-inactive").checked;
-    tbody.innerHTML = "";
-
-    Object.values(this.data.devices).forEach((device) => {
-      if (!showInactive && !device.is_active) return;
-
-      const row = tbody.insertRow();
-      const statusClass = device.is_active ? "active" : "inactive";
-      const statusText = device.is_active ? "Online" : "Offline";
-
-      row.innerHTML = `
-                <td><strong>${device.ip}</strong></td>
-                <td><code>${device.mac}</code></td>
-                <td>${device.hostname || "-"}</td>
-                <td>${this.formatTimestamp(device.last_seen)}</td>
-                <td><span class="status ${statusClass}">${statusText}</span></td>
-            `;
-    });
-  }
-
-  updatePingTable() {
-    const tbody = document.querySelector("#ping-table tbody");
-    tbody.innerHTML = "";
-
-    Object.values(this.data.pings).forEach((ping) => {
-      const row = tbody.insertRow();
-      const statusClass =
-        ping.packet_loss < 10
-          ? "good"
-          : ping.packet_loss < 50
-          ? "warning"
-          : "error";
-
-      row.innerHTML = `
-                <td><strong>${ping.host}</strong></td>
-                <td>${this.formatLatency(ping.last_latency)}</td>
-                <td>${this.formatLatency(ping.avg_latency)}</td>
-                <td class="${statusClass}">${ping.packet_loss.toFixed(1)}%</td>
-                <td><span class="status ${statusClass}">●</span></td>
-            `;
-    });
-  }
-
-  updateConnectionStatus(connected) {
-    const status = document.getElementById("connection-status");
-    if (connected) {
-      status.textContent = "● Connected";
-      status.className = "status connected";
-    } else {
-      status.textContent = "● Disconnected";
-      status.className = "status disconnected";
-    }
-  }
-
-  updateLastUpdate() {
-    document.getElementById(
-      "last-update"
-    ).textContent = `Last update: ${new Date().toLocaleTimeString()}`;
-  }
-
-  formatBytes(bytes) {
-    if (bytes === 0) return "0 B";
-    const k = 1024;
-    const sizes = ["B", "KB", "MB", "GB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
-  }
-
-  formatLatency(nanoseconds) {
-    if (!nanoseconds) return "0ms";
-    const ms = nanoseconds / 1000000;
-    return ms.toFixed(1) + "ms";
-  }
-
-  formatTimestamp(timestamp) {
-    const date = new Date(timestamp);
-    const now = new Date();
-    const diff = now - date;
-
-    if (diff < 60000) return "Just now";
-    if (diff < 3600000) return Math.floor(diff / 60000) + "m ago";
-    if (diff < 86400000) return Math.floor(diff / 3600000) + "h ago";
-
-    return date.toLocaleDateString() + " " + date.toLocaleTimeString();
+    const older = [...seconds.keys()].sort((a, b) => a - b).map((key) => seconds.get(key));
+    state.throughput = [...older, ...state.throughput].slice(-HISTORY);
+  } catch (error) {
+    console.warn("No traffic history:", error);
   }
 }
 
-// Export functions
-function exportData(type) {
-  const url = `/api/export/csv?type=${type}`;
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = `network_${type}_${
-    new Date().toISOString().split("T")[0]
-  }.csv`;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-
-  // Close modal
-  document.getElementById("export-modal").style.display = "none";
+function setConnection(level, label) {
+  const element = $("#connection");
+  element.className = `badge ${level}`;
+  element.lastElementChild.textContent = label;
 }
 
-// Initialize dashboard when DOM is loaded
-document.addEventListener("DOMContentLoaded", () => {
-  window.dashboard = new NetworkDashboard();
+function connect() {
+  const socket = new WebSocket(`${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/ws`);
+  socket.onopen = () => setConnection("good", "Live");
+  socket.onmessage = (event) => receive(JSON.parse(event.data));
+  socket.onclose = () => {
+    setConnection("bad", "Disconnected");
+    setTimeout(connect, 5000);
+  };
+}
+
+// ---------- start ----------
+function setTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+}
+let stored = null;
+try { stored = localStorage.getItem("theme"); } catch { /* storage blocked */ }
+setTheme(stored || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+
+$("#theme").addEventListener("click", () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  setTheme(next);
+  try { localStorage.setItem("theme", next); } catch { /* storage blocked */ }
+  draw();
 });
+$("#device-search").addEventListener("input", drawDevices);
+$("#show-inactive").addEventListener("change", drawDevices);
+document.addEventListener("click", (event) => {
+  for (const menu of document.querySelectorAll(".menu[open]")) {
+    if (!menu.contains(event.target) || event.target.closest("a")) menu.open = false;
+  }
+});
+
+Chart.defaults.font.family = getComputedStyle(document.body).fontFamily;
+charts.throughput = lineChart("#bandwidth-chart", (v) => `${bytes(v)}/s`);
+charts.latency = lineChart("#latency-chart", (v) => `${Math.round(v * 10) / 10} ms`);
+draw();
+loadHistory().then(connect);

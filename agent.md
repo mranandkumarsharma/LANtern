@@ -1,0 +1,36 @@
+# Agent guide — Network Monitor
+
+Go HTTP server with an embedded dashboard; all data is in memory.
+
+## Commands
+
+```bash
+gofmt -l . && go vet ./... && go test -race ./...
+go run . -discover=false      # run without scanning the network
+```
+
+## Layout
+
+| Path | Responsibility |
+|---|---|
+| `main.go` | Flags, wiring, shutdown |
+| `internal/collector` | Interface counters, ping, ARP, gateway, discovery |
+| `internal/storage` | Thread-safe store; getters return copies |
+| `internal/api` | JSON, CSV, WebSocket, security headers |
+| `web/` | Dashboard, compiled in with `go:embed` |
+
+## Rules
+
+- Listen on loopback by default. Do not add CORS headers or accept foreign
+  WebSocket origins.
+- Hostnames come from other machines: set them with `textContent`, never
+  `innerHTML`, and keep CSV cells formula-safe.
+- Never hand out pointers into the store.
+- Sweep private networks only, at most a /24.
+- Parsers for system command output need a fixture test per platform.
+- New files under `web/` must be listed in `web/embed.go`.
+
+## Handoff
+
+Read `handoff.md` (local only, never commit it) before starting, and update it
+before you finish any task.
