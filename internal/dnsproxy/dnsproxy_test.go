@@ -16,7 +16,10 @@ func ask(t *testing.T, addr, network, name string, qtype uint16) *dns.Msg {
 	t.Helper()
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(name), qtype)
-	response, _, err := (&dns.Client{Net: network}).Exchange(m, addr)
+	// Longer than the server's upstream timeout: Windows can take all of it to
+	// give up on a dead upstream before the next one is tried.
+	client := &dns.Client{Net: network, Timeout: 2 * upstreamTimeout}
+	response, _, err := client.Exchange(m, addr)
 	if err != nil {
 		t.Fatal(err)
 	}
