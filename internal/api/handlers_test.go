@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"network-monitor/internal/storage"
-	"network-monitor/web"
+	"lantern/internal/storage"
+	"lantern/web"
 
 	"github.com/gorilla/websocket"
 )

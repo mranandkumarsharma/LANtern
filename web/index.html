@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Network Monitor</title>
+  <title>LANtern</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
   <script src="chart.min.js" defer></script>
@@ -23,7 +23,7 @@
 
   <header class="top">
     <span class="logo"><svg><use href="#i-pulse"/></svg></span>
-    <h1>Network Monitor</h1>
+    <h1>LANtern</h1>
     <span id="connection" class="badge warn" role="status"><i></i><span>Connecting</span></span>
     <span class="spacer"></span>
     <span id="last-update" class="muted"></span>
@@ -75,6 +75,22 @@
       </div>
       <div class="scroll"><table id="devices-table">
         <thead><tr><th>IP address</th><th>Hostname</th><th>MAC address</th><th>Last seen</th><th>Status</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
+
+    <article class="card" id="dns-card" hidden>
+      <div class="card-head"><h3>DNS lookups</h3><span id="dns-summary" class="muted"></span></div>
+      <div class="scroll tall"><table id="dns-table">
+        <thead><tr><th>Time</th><th>Name</th><th>Type</th><th>Result</th><th>Answered by</th><th class="num">Took</th><th>Client</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </article>
+
+    <article class="card" id="capture-card" hidden>
+      <div class="card-head"><h3>Packets</h3><span id="capture-summary" class="muted"></span></div>
+      <div class="scroll tall"><table id="capture-table">
+        <thead><tr><th>Time</th><th>Protocol</th><th>Source</th><th>Destination</th><th class="num">Size</th><th>Flags</th></tr></thead>
         <tbody></tbody>
       </table></div>
     </article>

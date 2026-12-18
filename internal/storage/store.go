@@ -19,6 +19,8 @@ type Store struct {
 	interfaces map[string]*InterfaceStats
 	devices    map[string]*Device
 	pings      map[string]*PingStats
+	dns        ring[DNSQuery]
+	packets    ring[Packet]
 	now        func() time.Time
 }
 

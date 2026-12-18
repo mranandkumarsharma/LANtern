@@ -102,7 +102,7 @@ func TestProbeLoopback(t *testing.T) {
 	}
 	if rtt, err := pingICMP("127.0.0.1", time.Second); err != nil {
 		t.Logf("ICMP sockets not permitted here: %v", err)
-	} else if rtt <= 0 {
+	} else if rtt < 0 { // Windows clocks can read 0 over loopback
 		t.Errorf("rtt = %v", rtt)
 	}
 }

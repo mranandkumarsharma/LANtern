@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"network-monitor/internal/storage"
+	"lantern/internal/storage"
 
 	"github.com/gorilla/mux"
 	"github.com/gorilla/websocket"
@@ -24,6 +24,8 @@ import (
 const (
 	liveInterval = 2 * time.Second
 	writeTimeout = 10 * time.Second
+	// The live feed carries only the newest log entries.
+	liveLogEntries = 40
 )
 
 type handler struct {
@@ -53,6 +55,8 @@ func New(store *storage.Store, web fs.FS, localOnly bool) http.Handler {
 	a.HandleFunc("/ping", h.pings).Methods(http.MethodGet)
 	a.HandleFunc("/ping/{host}", h.ping).Methods(http.MethodGet)
 	a.HandleFunc("/export/csv", h.exportCSV).Methods(http.MethodGet)
+	a.HandleFunc("/dns", h.dnsLog).Methods(http.MethodGet)
+	a.HandleFunc("/packets", h.packetLog).Methods(http.MethodGet)
 
 	r.HandleFunc("/ws", h.live)
 	r.PathPrefix("/").Handler(http.FileServerFS(web))
@@ -137,6 +141,14 @@ func (h *handler) ping(w http.ResponseWriter, r *http.Request) {
 	reply(w, http.StatusNotFound, nil, "Host not found")
 }
 
+func (h *handler) dnsLog(w http.ResponseWriter, _ *http.Request) {
+	reply(w, http.StatusOK, h.store.Queries(storage.MaxLogEntries), "")
+}
+
+func (h *handler) packetLog(w http.ResponseWriter, _ *http.Request) {
+	reply(w, http.StatusOK, h.store.Packets(storage.MaxLogEntries), "")
+}
+
 func (h *handler) exportCSV(w http.ResponseWriter, r *http.Request) {
 	kind := r.URL.Query().Get("type")
 	if kind == "" {
@@ -156,7 +168,7 @@ func (h *handler) exportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="network_%s_%s.csv"`,
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="lantern_%s_%s.csv"`,
 		kind, time.Now().Format("2006-01-02_15-04-05")))
 	writer := csv.NewWriter(w)
 	if err := writer.WriteAll(rows); err != nil {
@@ -270,5 +282,7 @@ func (h *handler) snapshot() map[string]any {
 		"total_devices":  len(devices),
 		"total_rx":       rx,
 		"total_tx":       tx,
+		"dns":            h.store.Queries(liveLogEntries),
+		"capture":        h.store.Packets(liveLogEntries),
 	}
 }

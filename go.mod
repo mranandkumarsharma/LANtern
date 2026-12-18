@@ -1,10 +1,12 @@
-module network-monitor
+module lantern
 
 go 1.26.0
 
 require (
+	github.com/google/gopacket v1.1.19
 	github.com/gorilla/mux v1.8.1
 	github.com/gorilla/websocket v1.5.3
+	github.com/miekg/dns v1.1.74
 	github.com/shirou/gopsutil/v3 v3.24.5
 )
 

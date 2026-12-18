@@ -1,4 +1,4 @@
-# Agent guide — Network Monitor
+# Agent guide — LANtern
 
 Go HTTP server with an embedded dashboard; all data is in memory.
 
@@ -16,6 +16,8 @@ go run . -discover=false      # run without scanning the network
 | `main.go` | Flags, wiring, shutdown |
 | `internal/collector` | Interface counters, ping, ARP, gateway, discovery |
 | `internal/storage` | Thread-safe store; getters return copies |
+| `internal/dnsproxy` | DNS forwarder, records, cache |
+| `internal/capture` | Packet header summaries; live capture behind `-tags pcap` |
 | `internal/api` | JSON, CSV, WebSocket, security headers |
 | `web/` | Dashboard, compiled in with `go:embed` |
 
@@ -27,6 +29,8 @@ go run . -discover=false      # run without scanning the network
   `innerHTML`, and keep CSV cells formula-safe.
 - Never hand out pointers into the store.
 - Sweep private networks only, at most a /24.
+- Never store packet contents. DNS and capture require a loopback `-addr`.
+- The default build must not need cgo libraries.
 - Parsers for system command output need a fixture test per platform.
 - New files under `web/` must be listed in `web/embed.go`.
 

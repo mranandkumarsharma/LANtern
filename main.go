@@ -1,4 +1,4 @@
-// Command network-monitor serves a live dashboard of the local network.
+// Command lantern serves a live dashboard of the local network.
 package main
 
 import (
@@ -14,16 +14,28 @@ import (
 	"syscall"
 	"time"
 
-	"network-monitor/internal/api"
-	"network-monitor/internal/collector"
-	"network-monitor/internal/storage"
-	"network-monitor/web"
+	"lantern/internal/api"
+	"lantern/internal/capture"
+	"lantern/internal/collector"
+	"lantern/internal/dnsproxy"
+	"lantern/internal/storage"
+	"lantern/web"
 )
+
+// fields splits a comma-separated flag.
+func fields(list string) []string {
+	return strings.FieldsFunc(list, func(r rune) bool { return r == ',' || r == ' ' })
+}
 
 func main() {
 	addr := flag.String("addr", "127.0.0.1:8080", "listen address; use :8080 to allow other devices (there is no login)")
 	discover := flag.Bool("discover", true, "find devices by pinging the local network")
 	targets := flag.String("targets", "8.8.8.8,1.1.1.1", "comma-separated hosts to monitor, besides the gateway")
+	dnsAddr := flag.String("dns", "", "run a logging DNS forwarder here, e.g. 127.0.0.1:5353")
+	upstreams := flag.String("dns-upstream", "1.1.1.1:53,8.8.8.8:53", "resolvers to forward to")
+	recordsFile := flag.String("dns-records", "", "hosts-style file of names to answer locally")
+	device := flag.String("capture", "", "summarise packet headers on this interface, e.g. en0 (needs -tags pcap)")
+	filter := flag.String("capture-filter", "", "BPF filter for -capture, e.g. 'tcp port 443'")
 	flag.Parse()
 
 	host, _, err := net.SplitHostPort(*addr)
@@ -36,12 +48,44 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Lookups and packets reveal what people do, so they never leave this machine.
+	if !localOnly && (*dnsAddr != "" || *device != "") {
+		log.Fatal("-dns and -capture need a loopback -addr: the dashboard has no login")
+	}
+
 	store := storage.NewStore()
+	if *dnsAddr != "" {
+		records := dnsproxy.Records{}
+		if *recordsFile != "" {
+			file, err := os.Open(*recordsFile)
+			if err != nil {
+				log.Fatal(err)
+			}
+			records, err = dnsproxy.ParseRecords(file)
+			file.Close()
+			if err != nil {
+				log.Fatal(err)
+			}
+		}
+		listening, err := dnsproxy.New(store, records, fields(*upstreams)).Serve(ctx, *dnsAddr)
+		if err != nil {
+			log.Fatalf("DNS server: %v", err)
+		}
+		store.EnableDNS()
+		log.Printf("DNS forwarder on %s", listening)
+	}
+	if *device != "" {
+		if err := capture.Start(ctx, store, *device, *filter); err != nil {
+			log.Fatal(err)
+		}
+		store.EnableCapture()
+		log.Printf("capturing packet headers on %s", *device)
+	}
 	go collector.NewTrafficCollector(store).Start(ctx, 2*time.Second)
 	if *discover {
 		go collector.NewDeviceCollector(store).Start(ctx, 30*time.Second)
 	}
-	pings := collector.NewPingCollector(store, strings.FieldsFunc(*targets, func(r rune) bool { return r == ',' || r == ' ' }))
+	pings := collector.NewPingCollector(store, fields(*targets))
 	go pings.Start(ctx, 5*time.Second)
 
 	server := &http.Server{
