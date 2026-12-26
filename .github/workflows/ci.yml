@@ -23,4 +23,4 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y libpcap-dev; fi
-          go vet -tags pcap ./... && go build -tags pcap -o /dev/null .
+          go vet -tags pcap ./... && go test -tags pcap ./internal/capture && go build -tags pcap -o /dev/null .
