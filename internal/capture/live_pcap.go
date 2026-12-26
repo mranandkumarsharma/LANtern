@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"lantern/internal/storage"
@@ -29,21 +30,30 @@ func Start(ctx context.Context, store *storage.Store, device, filter string) err
 			return fmt.Errorf("capture filter: %w", err)
 		}
 	}
-	link := handle.LinkType()
 	go func() {
 		defer handle.Close()
-		for ctx.Err() == nil {
-			data, info, err := handle.ReadPacketData()
-			if errors.Is(err, pcap.NextErrorTimeoutExpired) {
-				continue
-			}
-			if err != nil {
-				return
-			}
-			packet := gopacket.NewPacket(data, link, gopacket.Default)
-			packet.Metadata().CaptureInfo = info
-			store.AddPacket(Summarise(packet))
+		if err := read(ctx, store, handle); err != nil {
+			log.Printf("packet capture on %s stopped: %v", device, err)
 		}
 	}()
+	return nil
+}
+
+// read stores packets until ctx is cancelled. It returns an error if no more can be
+// read, for example because the interface has gone.
+func read(ctx context.Context, store *storage.Store, handle *pcap.Handle) error {
+	link := handle.LinkType()
+	for ctx.Err() == nil {
+		data, info, err := handle.ReadPacketData()
+		if errors.Is(err, pcap.NextErrorTimeoutExpired) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		packet := gopacket.NewPacket(data, link, gopacket.Default)
+		packet.Metadata().CaptureInfo = info
+		store.AddPacket(Summarise(packet))
+	}
 	return nil
 }

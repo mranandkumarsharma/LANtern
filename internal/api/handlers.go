@@ -10,6 +10,8 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,7 +44,8 @@ type response struct {
 }
 
 // New builds the HTTP handler. When localOnly is set, requests must address the
-// server by a loopback name, which blocks DNS rebinding.
+// server by a loopback name, otherwise by an address or a local name. That blocks DNS
+// rebinding, where a web site points its own name at this machine.
 func New(store *storage.Store, web fs.FS, localOnly bool) http.Handler {
 	h := &handler{store: store}
 	r := mux.NewRouter()
@@ -65,8 +68,8 @@ func New(store *storage.Store, web fs.FS, localOnly bool) http.Handler {
 
 func secure(next http.Handler, localOnly bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if localOnly && !isLoopbackHost(r.Host) {
-			http.Error(w, "forbidden host", http.StatusForbidden)
+		if !isLoopbackHost(r.Host) && (localOnly || !isLocalName(r.Host)) {
+			http.Error(w, "forbidden host: open the dashboard by its IP address", http.StatusForbidden)
 			return
 		}
 		header := w.Header()
@@ -77,13 +80,34 @@ func secure(next http.Handler, localOnly bool) http.Handler {
 	})
 }
 
-func isLoopbackHost(hostport string) bool {
+func hostOnly(hostport string) string {
 	host, _, err := net.SplitHostPort(hostport)
 	if err != nil {
-		host = strings.Trim(hostport, "[]")
+		return strings.Trim(hostport, "[]")
 	}
+	return host
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := hostOnly(hostport)
 	ip := net.ParseIP(host)
 	return strings.EqualFold(host, "localhost") || ip != nil && ip.IsLoopback()
+}
+
+// isLocalName accepts addresses, this machine's name and names that cannot be
+// registered on the internet.
+func isLocalName(hostport string) bool {
+	host := strings.ToLower(strings.TrimSuffix(hostOnly(hostport), "."))
+	if _, err := netip.ParseAddr(host); err == nil || !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range []string{".local", ".lan", ".home", ".home.arpa", ".internal"} {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	own, err := os.Hostname()
+	return err == nil && strings.EqualFold(host, own)
 }
 
 func reply(w http.ResponseWriter, code int, data any, problem string) {

@@ -83,3 +83,27 @@ func TestRejectsForeignHostAndOrigin(t *testing.T) {
 		t.Fatalf("no live data: %v %v", err, message)
 	}
 }
+
+// With -addr :8080 other computers may connect, but a web site must still not get
+// in by pointing its own name at this machine (DNS rebinding).
+func TestLANModeRefusesPublicNames(t *testing.T) {
+	s := httptest.NewServer(New(storage.NewStore(), web.Files, false))
+	defer s.Close()
+	for host, want := range map[string]int{
+		"":                      200,
+		"192.168.1.5:8080":      200,
+		"[fe80::1]:8080":        200,
+		"localhost:8080":        200,
+		"office-mac:8080":       200,
+		"Office-Mac.local:8080": 200,
+		"nas.home.arpa":         200,
+		"nas.lan.":              200,
+		"attacker.example:8080": 403,
+		"local.attacker.com":    403,
+		"192.168.1.5.nip.io":    403,
+	} {
+		if code, _, _ := get(t, s.URL+"/api/devices", host); code != want {
+			t.Errorf("Host %q: got %d, want %d", host, code, want)
+		}
+	}
+}

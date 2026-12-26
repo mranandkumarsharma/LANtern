@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"io"
 	"net/netip"
+	"strconv"
 	"strings"
 )
 
@@ -14,7 +15,11 @@ func parseARP(r io.Reader) map[string]string {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		var ip, mac string
-		for _, field := range strings.Fields(scanner.Text()) {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) == 6 && staleProcEntry(fields[2]) {
+			continue
+		}
+		for _, field := range fields {
 			if addr, err := netip.ParseAddr(strings.Trim(field, "()")); err == nil {
 				// Windows prints an "Interface: <own address>" header line.
 				if ip == "" && addr.Is4() && !strings.HasPrefix(strings.TrimSpace(scanner.Text()), "Interface:") {
@@ -29,6 +34,14 @@ func parseARP(r io.Reader) map[string]string {
 		}
 	}
 	return entries
+}
+
+// staleProcEntry reads the flags column of Linux's /proc/net/arp. Linux keeps the
+// line and even the MAC address of a device that stopped answering, but clears
+// flag 2 ("complete").
+func staleProcEntry(flags string) bool {
+	n, err := strconv.ParseUint(flags, 0, 32)
+	return err == nil && strings.HasPrefix(flags, "0x") && n&2 == 0
 }
 
 // normalizeMAC accepts ':' or '-' separators and the unpadded octets that macOS

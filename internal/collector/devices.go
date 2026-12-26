@@ -18,6 +18,7 @@ import (
 
 const (
 	sweepWorkers = 64
+	nameWorkers  = 16
 	// Larger networks are scanned only around our own address.
 	maxSweepBits = 24
 )
@@ -26,12 +27,13 @@ const (
 // system ARP table.
 type DeviceCollector struct {
 	store  *storage.Store
+	lookup func(ctx context.Context, ip string) string
 	warned bool
 }
 
 // NewDeviceCollector returns a collector that records devices in store.
 func NewDeviceCollector(store *storage.Store) *DeviceCollector {
-	return &DeviceCollector{store: store}
+	return &DeviceCollector{store: store, lookup: lookupName}
 }
 
 // Start scans immediately and then every interval until ctx is cancelled.
@@ -62,12 +64,31 @@ func (dc *DeviceCollector) discover(ctx context.Context) {
 		}
 	}
 
+	dc.record(ctx, devices)
+}
+
+// record stores the devices at once and adds their names as they are found:
+// a resolver that does not answer costs a second for each.
+func (dc *DeviceCollector) record(ctx context.Context, devices map[string]string) {
+	for ip, mac := range devices {
+		dc.store.UpdateDevice(ip, mac, "")
+	}
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, nameWorkers)
 	for ip, mac := range devices {
 		if ctx.Err() != nil {
-			return
+			break
 		}
-		dc.store.UpdateDevice(ip, mac, lookupName(ctx, ip))
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-slots; wg.Done() }()
+			if name := dc.lookup(ctx, ip); name != "" {
+				dc.store.UpdateDevice(ip, mac, name)
+			}
+		}()
 	}
+	wg.Wait()
 }
 
 // readARP returns the system's ARP table. Linux exposes it as a file, so the
@@ -82,9 +103,10 @@ func readARP(ctx context.Context) ([]byte, error) {
 	return exec.CommandContext(ctx, "arp", "-a", "-n").Output()
 }
 
-// localPrefix returns the private IPv4 network of the first active interface,
-// narrowed to at most 254 hosts.
+// localPrefix returns the private IPv4 network to scan, narrowed to at most 254
+// hosts.
 func localPrefix() (netip.Prefix, bool) {
+	var networks []string
 	interfaces, err := net.Interfaces()
 	if err != nil {
 		log.Printf("listing interfaces: %v", err)
@@ -100,13 +122,31 @@ func localPrefix() (netip.Prefix, bool) {
 		}
 		for _, a := range addrs {
 			if ipnet, ok := a.(*net.IPNet); ok {
-				if prefix, ok := sweepPrefix(ipnet.String()); ok {
-					return prefix, true
-				}
+				networks = append(networks, ipnet.String())
 			}
 		}
 	}
-	return netip.Prefix{}, false
+	return choosePrefix(networks, defaultGateway())
+}
+
+// choosePrefix prefers the network of the default gateway: the first one may belong
+// to a virtual machine.
+func choosePrefix(networks []string, gateway string) (netip.Prefix, bool) {
+	var first netip.Prefix
+	router, _ := netip.ParseAddr(gateway)
+	for _, network := range networks {
+		prefix, ok := sweepPrefix(network)
+		if !ok {
+			continue
+		}
+		if whole, err := netip.ParsePrefix(network); err == nil && whole.Contains(router) {
+			return prefix, true
+		}
+		if !first.IsValid() {
+			first = prefix
+		}
+	}
+	return first, first.IsValid()
 }
 
 func sweepPrefix(cidr string) (netip.Prefix, bool) {
@@ -168,7 +208,14 @@ func ping(ctx context.Context, ip string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, "ping", args...).Run() == nil
+	out, err := exec.CommandContext(ctx, "ping", args...).Output()
+	return answered(runtime.GOOS, string(out), err)
+}
+
+// answered judges the result of the ping command. On Windows it also succeeds when
+// this machine reports that the address is unreachable; only a real reply has a TTL.
+func answered(goos, output string, err error) bool {
+	return err == nil && (goos != "windows" || strings.Contains(output, "TTL="))
 }
 
 func lookupName(ctx context.Context, ip string) string {

@@ -2,12 +2,17 @@ package collector
 
 import (
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"lantern/internal/storage"
 )
 
 func TestParseARP(t *testing.T) {
@@ -24,8 +29,11 @@ func TestParseARP(t *testing.T) {
 			map[string]string{"10.0.0.2": "aa:bb:cc:dd:ee:01"}},
 		"Linux /proc/net/arp": {`IP address       HW type     Flags       HW address            Mask     Device
 10.0.0.1         0x1         0x2         aa:bb:cc:dd:ee:02     *        eth0
-10.0.0.9         0x1         0x0         00:00:00:00:00:00     *        eth0`,
-			map[string]string{"10.0.0.1": "aa:bb:cc:dd:ee:02"}},
+10.0.0.9         0x1         0x0         00:00:00:00:00:00     *        eth0
+10.0.0.8         0x1         0x0         aa:bb:cc:dd:ee:08     *        eth0
+10.0.0.7         0x1         0x6         aa:bb:cc:dd:ee:07     *        eth0`,
+			// Flag 2 means resolved; without it the device no longer answers.
+			map[string]string{"10.0.0.1": "aa:bb:cc:dd:ee:02", "10.0.0.7": "aa:bb:cc:dd:ee:07"}},
 		"Windows": {`
 Interface: 192.168.1.20 --- 0x5
   Internet Address      Physical Address      Type
@@ -104,5 +112,115 @@ func TestProbeLoopback(t *testing.T) {
 		t.Logf("ICMP sockets not permitted here: %v", err)
 	} else if rtt < 0 { // Windows clocks can read 0 over loopback
 		t.Errorf("rtt = %v", rtt)
+	}
+}
+
+// Windows' ping succeeds when a router or this machine itself answers that the
+// address cannot be reached.
+func TestAnswered(t *testing.T) {
+	const (
+		reply       = "Reply from 192.168.1.7: bytes=32 time=3ms TTL=64\r\n"
+		unreachable = "Reply from 192.168.1.20: Destination host unreachable.\r\n"
+	)
+	for _, tc := range []struct {
+		goos, output string
+		err          error
+		want         bool
+	}{
+		{"windows", reply, nil, true},
+		{"windows", unreachable, nil, false},
+		{"windows", "Request timed out.", errors.New("exit status 1"), false},
+		{"linux", "1 packets transmitted, 1 received", nil, true},
+		{"darwin", "", errors.New("exit status 2"), false},
+	} {
+		if got := answered(tc.goos, tc.output, tc.err); got != tc.want {
+			t.Errorf("%s %q: got %v", tc.goos, tc.output, got)
+		}
+	}
+}
+
+// The network to scan is the one that leads to the internet, not that of a
+// virtual machine which happens to come first.
+func TestChoosePrefix(t *testing.T) {
+	networks := []string{"fe80::1/64", "172.28.0.1/20", "192.168.1.20/24"}
+	for gateway, want := range map[string]string{
+		"192.168.1.1": "192.168.1.0/24",
+		"":            "172.28.0.0/24",
+		"203.0.113.1": "172.28.0.0/24",
+		"172.28.9.9":  "172.28.0.0/24", // outside the part that is scanned, but the same network
+	} {
+		if got, ok := choosePrefix(networks, gateway); !ok || got.String() != want {
+			t.Errorf("gateway %q: got %v, want %s", gateway, got, want)
+		}
+	}
+	if got, ok := choosePrefix([]string{"8.8.8.8/24"}, "8.8.8.1"); ok {
+		t.Errorf("public network must not be scanned: %v", got)
+	}
+}
+
+// Name lookups can be slow or unanswered; devices must not wait for them.
+func TestSlowNamesDoNotHideDevices(t *testing.T) {
+	store := storage.NewStore()
+	dc := NewDeviceCollector(store)
+	release := make(chan struct{})
+	dc.lookup = func(context.Context, string) string { <-release; return "nas" }
+	devices := map[string]string{}
+	for _, ip := range hosts(netip.MustParsePrefix("192.168.1.0/27")) {
+		devices[ip] = "aa:bb:cc:dd:ee:01"
+	}
+	done := make(chan struct{})
+	go func() { dc.record(context.Background(), devices); close(done) }()
+	defer func() { <-done }()
+	defer close(release)
+	for start := time.Now(); len(store.Devices()) != len(devices); time.Sleep(time.Millisecond) {
+		if time.Since(start) > 2*time.Second {
+			t.Fatalf("%d of %d devices known while names are looked up", len(store.Devices()), len(devices))
+		}
+	}
+}
+
+func TestNamesAreLookedUpInParallel(t *testing.T) {
+	store := storage.NewStore()
+	dc := NewDeviceCollector(store)
+	dc.lookup = func(context.Context, string) string { time.Sleep(50 * time.Millisecond); return "nas" }
+	devices := map[string]string{}
+	for _, ip := range hosts(netip.MustParsePrefix("192.168.1.0/26")) {
+		devices[ip] = ""
+	}
+	start := time.Now()
+	dc.record(context.Background(), devices)
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("%d lookups took %v", len(devices), took)
+	}
+	for ip, d := range store.Devices() {
+		if d.Hostname != "nas" {
+			t.Errorf("%s has no name", ip)
+		}
+	}
+}
+
+// A machine that refuses a connection is there.
+func TestRefusedConnectionMeansReachable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows retries refused connections, so their time says nothing")
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, port, _ := net.SplitHostPort(listener.Addr().String())
+	if _, method, ok := probeTCP("127.0.0.1", port); !ok || method != "TCP:"+port {
+		t.Errorf("open port: %v %q", ok, method)
+	}
+	listener.Close()
+	if _, method, ok := probeTCP("127.0.0.1", port); !ok || method != "TCP:"+port {
+		t.Errorf("closed port: %v %q", ok, method)
+	}
+}
+
+func TestTargetsAreUnique(t *testing.T) {
+	got := unique([]string{"192.168.1.1", "8.8.8.8", "192.168.1.1", "8.8.8.8", "nas"})
+	if want := []string{"192.168.1.1", "8.8.8.8", "nas"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

@@ -2,11 +2,14 @@ package collector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"lantern/internal/storage"
@@ -29,8 +32,20 @@ func NewPingCollector(store *storage.Store, targets []string) *PingCollector {
 	if gateway := defaultGateway(); gateway != "" {
 		targets = append([]string{gateway}, targets...)
 	}
+	targets = unique(targets)
 	log.Printf("ping targets: %v", targets)
 	return &PingCollector{store: store, targets: targets, up: map[string]bool{}}
+}
+
+// unique drops repeated targets, such as a gateway that is also in the list.
+func unique(targets []string) []string {
+	var result []string
+	for _, target := range targets {
+		if !slices.Contains(result, target) {
+			result = append(result, target)
+		}
+	}
+	return result
 }
 
 // Start probes immediately and then every interval until ctx is cancelled.
@@ -79,16 +94,27 @@ func probe(host string) (time.Duration, string, error) {
 	if icmpErr == nil {
 		return rtt, "ICMP", nil
 	}
-	for _, port := range []string{"443", "80", "53"} {
-		start := time.Now()
-		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), probeTimeout)
-		if err == nil {
-			rtt := time.Since(start)
-			conn.Close()
-			return rtt, "TCP:" + port, nil
-		}
+	if rtt, method, ok := probeTCP(host, "443", "80", "53"); ok {
+		return rtt, method, nil
 	}
 	return 0, "FAILED", fmt.Errorf("no TCP port answered; ICMP: %w", icmpErr)
+}
+
+// probeTCP times a connection to the first port that answers. A refusal is an
+// answer too: the machine is there.
+func probeTCP(host string, ports ...string) (time.Duration, string, bool) {
+	for _, port := range ports {
+		start := time.Now()
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), probeTimeout)
+		rtt := time.Since(start)
+		if err == nil {
+			conn.Close()
+		}
+		if err == nil || errors.Is(err, syscall.ECONNREFUSED) {
+			return rtt, "TCP:" + port, true
+		}
+	}
+	return 0, "", false
 }
 
 // pingICMP uses a raw socket when permitted, otherwise the unprivileged

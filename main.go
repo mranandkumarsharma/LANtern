@@ -67,7 +67,11 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		listening, err := dnsproxy.New(store, records, fields(*upstreams)).Serve(ctx, *dnsAddr)
+		resolvers, err := dnsproxy.ParseUpstreams(fields(*upstreams))
+		if err != nil {
+			log.Fatalf("-dns-upstream: %v", err)
+		}
+		listening, err := dnsproxy.New(store, records, resolvers).Serve(ctx, *dnsAddr)
 		if err != nil {
 			log.Fatalf("DNS server: %v", err)
 		}
