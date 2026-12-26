@@ -6,6 +6,7 @@ Go HTTP server with an embedded dashboard; all data is in memory.
 
 ```bash
 gofmt -l . && go vet ./... && go test -race ./...
+go test -tags pcap ./internal/capture   # needs libpcap (part of macOS)
 go run . -discover=false      # run without scanning the network
 ```
 
@@ -20,6 +21,7 @@ go run . -discover=false      # run without scanning the network
 | `internal/capture` | Packet header summaries; live capture behind `-tags pcap` |
 | `internal/api` | JSON, CSV, WebSocket, security headers |
 | `web/` | Dashboard, compiled in with `go:embed` |
+| `scripts/ci-retry.sh` | Starts CI again when GitHub had no Mac, with a test |
 
 ## Rules
 
@@ -31,6 +33,10 @@ go run . -discover=false      # run without scanning the network
 - Sweep private networks only, at most a /24.
 - Never store packet contents. DNS and capture require a loopback `-addr`.
 - The default build must not need cgo libraries.
+- With a non-loopback `-addr`, refuse `Host` names that could be public (DNS rebinding).
+- DNS: EDNS options are per hop. Build a new message for the resolver, check that its
+  reply is for the same question, and count down the lifetime of cached answers.
+- `docs/dashboard.png` shows sample data. Never publish a picture of a real network.
 - Parsers for system command output need a fixture test per platform.
 - New files under `web/` must be listed in `web/embed.go`.
 
